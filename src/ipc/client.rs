@@ -59,6 +59,7 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
             action: match action.as_str() {
                 "reload" => niri_ipc::ScriptsAction::Reload,
                 "errors" => niri_ipc::ScriptsAction::Errors,
+                "trace" => niri_ipc::ScriptsAction::Trace,
                 _ => niri_ipc::ScriptsAction::List,
             },
         },

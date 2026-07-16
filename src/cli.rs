@@ -129,9 +129,9 @@ pub enum Msg {
     Inspect,
     /// Trace rule matching for the focused window.
     TraceRules,
-    /// Manage scripts (list, reload, errors).
+    /// Manage scripts (list, reload, errors, trace).
     Scripts {
-        /// Action: list (default), reload, errors.
+        /// Action: list (default), reload, errors, trace.
         #[arg(default_value = "list")]
         action: String,
     },

@@ -43,6 +43,14 @@ fn before_action(event, state, ctx) {
 
 // Runtime key policies run before static binds. An action string consumes the key.
 fn on_key(event, state, ctx) {
+    if event.pressed && event.mod && event.key == "F11" {
+        let column = ctx.focused_column();
+        if column != () {
+            column.set_width("60%");
+            column.set_display("tabbed");
+        }
+        return true;
+    }
     if event.pressed && event.mod && event.key == "F12" {
         return "toggle-overview";
     }
@@ -59,6 +67,7 @@ fn on_gesture(event, state, ctx) {
 
 fn on_config_reloaded(event, ctx) {
     ctx.set_interval("status", 60_000);
+    ctx.trace(`${ctx.columns().len()} columns; ${ctx.materials().len()} materials`);
 }
 
 fn on_timer(event, state, ctx) {

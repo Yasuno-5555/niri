@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use niri_config::{Action, PresetSize, WorkspaceReference};
-use niri_ipc::SizeChange;
+use niri_ipc::{ColumnDisplay, SizeChange};
 use rhai::{
     module_resolvers::FileModuleResolver, Array, Dynamic, Engine, EvalAltResult, ImmutableString,
     Map, Position, Scope, AST, INT,
@@ -165,6 +165,11 @@ pub struct ScriptWorkspace {
     data: Map,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScriptColumn {
+    data: Map,
+}
+
 /// Immutable output snapshot.
 #[derive(Debug, Clone)]
 pub struct ScriptOutput {
@@ -223,6 +228,8 @@ const MAX_PENDING_COMMANDS: usize = 64;
 const MAX_RUNTIME_ERRORS: usize = 64;
 const MAX_HUD_MESSAGE_LEN: usize = 512;
 const MAX_STORAGE_KEYS: usize = 256;
+const MAX_TRACE_LINES: usize = 128;
+const MAX_TRACE_LINE_LEN: usize = 512;
 
 fn script_file_mtimes(directory: Option<&Path>) -> HashMap<PathBuf, Option<SystemTime>> {
     let Some(directory) = directory else {
@@ -257,6 +264,7 @@ pub struct ScriptEngine {
     api_context: Arc<Mutex<ApiContext>>,
     runtime_errors: Mutex<Vec<String>>,
     timers: Mutex<Vec<ScriptTimer>>,
+    trace_log: Arc<Mutex<VecDeque<String>>>,
     reload_on_change: bool,
     allow_spawn: bool,
     watched_files: HashMap<PathBuf, Option<SystemTime>>,
@@ -279,14 +287,40 @@ impl ScriptEngine {
         }
 
         let api_context = Arc::new(Mutex::new(ApiContext::default()));
+        let trace_log = Arc::new(Mutex::new(VecDeque::new()));
 
         rhai_engine.register_type_with_name::<ScriptContext>("NiriContext");
         rhai_engine.register_type_with_name::<ScriptWindow>("Window");
         rhai_engine.register_type_with_name::<ScriptWorkspace>("Workspace");
+        rhai_engine.register_type_with_name::<ScriptColumn>("Column");
         rhai_engine.register_type_with_name::<ScriptOutput>("Output");
 
         register_snapshot_properties(&mut rhai_engine);
         register_typed_api(&mut rhai_engine, &api_context);
+
+        let script_trace_context = Arc::clone(&api_context);
+        let script_trace_log = Arc::clone(&trace_log);
+        rhai_engine.register_fn(
+            "trace",
+            move |_: ScriptContext, message: ImmutableString| -> bool {
+                let script = script_trace_context.lock().unwrap().script.clone();
+                if script.is_empty() {
+                    return false;
+                }
+                let message: String = message
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(MAX_TRACE_LINE_LEN)
+                    .collect();
+                info!("rhai[{script}]: {message}");
+                let mut lines = script_trace_log.lock().unwrap();
+                if lines.len() >= MAX_TRACE_LINES {
+                    lines.pop_front();
+                }
+                lines.push_back(format!("{script}: {message}"));
+                true
+            },
+        );
 
         let dispatch_context = Arc::clone(&api_context);
         rhai_engine.register_fn("dispatch", move |action: ImmutableString| -> bool {
@@ -340,6 +374,7 @@ impl ScriptEngine {
             api_context,
             runtime_errors: Mutex::new(Vec::new()),
             timers: Mutex::new(Vec::new()),
+            trace_log,
             reload_on_change: false,
             allow_spawn: false,
             watched_files: HashMap::new(),
@@ -786,6 +821,10 @@ impl ScriptEngine {
         errors
     }
 
+    pub fn traces(&self) -> Vec<String> {
+        self.trace_log.lock().unwrap().iter().cloned().collect()
+    }
+
     /// Check if scripting is enabled.
     pub fn is_enabled(&self) -> bool {
         self.enabled
@@ -882,6 +921,148 @@ fn event_callback_name(event: &LiquidEvent) -> &'static str {
     }
 }
 
+pub(crate) fn action_event(action: &Action) -> Map {
+    fn workspace_reference(reference: &WorkspaceReference) -> Dynamic {
+        let mut value = Map::new();
+        match reference {
+            WorkspaceReference::Id(id) => {
+                value.insert("type".into(), "id".into());
+                value.insert("value".into(), (*id as INT).into());
+            }
+            WorkspaceReference::Index(index) => {
+                value.insert("type".into(), "index".into());
+                value.insert("value".into(), (*index as INT).into());
+            }
+            WorkspaceReference::Name(name) => {
+                value.insert("type".into(), "name".into());
+                value.insert("value".into(), name.clone().into());
+            }
+        }
+        value.into()
+    }
+
+    fn size_change(change: &SizeChange) -> Dynamic {
+        let mut value = Map::new();
+        let (kind, amount): (&str, Dynamic) = match change {
+            SizeChange::SetFixed(value) => ("set-fixed", (*value as INT).into()),
+            SizeChange::SetProportion(value) => ("set-proportion", (*value).into()),
+            SizeChange::AdjustFixed(value) => ("adjust-fixed", (*value as INT).into()),
+            SizeChange::AdjustProportion(value) => ("adjust-proportion", (*value).into()),
+        };
+        value.insert("type".into(), kind.into());
+        value.insert("value".into(), amount);
+        value.into()
+    }
+
+    let debug = format!("{action:?}");
+    let kind = debug
+        .split(['(', '{'])
+        .next()
+        .unwrap_or(debug.as_str())
+        .trim()
+        .to_owned();
+    let mut args = Map::new();
+    match action {
+        Action::Quit(skip_confirmation) => {
+            args.insert("skip_confirmation".into(), (*skip_confirmation).into());
+        }
+        Action::Spawn(command) => {
+            let command: Array = command.iter().cloned().map(Dynamic::from).collect();
+            args.insert("command".into(), command.into());
+        }
+        Action::SpawnSh(command)
+        | Action::SetAnimationProfile(command)
+        | Action::SetMaterial(command)
+        | Action::ToggleScratchColumn(command) => {
+            args.insert("value".into(), command.clone().into());
+        }
+        Action::FocusColumn(index) | Action::MoveColumnToIndex(index) => {
+            args.insert("index".into(), (*index as INT).into());
+        }
+        Action::FocusWindow(id)
+        | Action::CloseWindowById(id)
+        | Action::FullscreenWindowById(id)
+        | Action::CenterWindowById(id)
+        | Action::ToggleWindowFloatingById(id) => {
+            args.insert("window_id".into(), (*id as INT).into());
+        }
+        Action::FocusWorkspace(reference) => {
+            args.insert("workspace".into(), workspace_reference(reference));
+        }
+        Action::MoveWorkspaceToIndex(index) => {
+            args.insert("index".into(), (*index as INT).into());
+        }
+        Action::MoveWorkspaceToIndexByRef { new_idx, reference } => {
+            args.insert("index".into(), (*new_idx as INT).into());
+            args.insert("workspace".into(), workspace_reference(reference));
+        }
+        Action::MoveWorkspaceToMonitorByRef {
+            output_name,
+            reference,
+        } => {
+            args.insert("output".into(), output_name.clone().into());
+            args.insert("workspace".into(), workspace_reference(reference));
+        }
+        Action::SetWorkspaceName(name) => {
+            args.insert("name".into(), name.clone().into());
+        }
+        Action::SetWorkspaceNameByRef { name, reference } => {
+            args.insert("name".into(), name.clone().into());
+            args.insert("workspace".into(), workspace_reference(reference));
+        }
+        Action::UnsetWorkSpaceNameByRef(reference) => {
+            args.insert("workspace".into(), workspace_reference(reference));
+        }
+        Action::MoveWindowToWorkspace(reference, focus)
+        | Action::MoveColumnToWorkspace(reference, focus) => {
+            args.insert("workspace".into(), workspace_reference(reference));
+            args.insert("focus".into(), (*focus).into());
+        }
+        Action::MoveWindowToWorkspaceById {
+            window_id,
+            reference,
+            focus,
+        } => {
+            args.insert("window_id".into(), (*window_id as INT).into());
+            args.insert("workspace".into(), workspace_reference(reference));
+            args.insert("focus".into(), (*focus).into());
+        }
+        Action::FocusMonitor(output)
+        | Action::MoveWindowToMonitor(output)
+        | Action::MoveColumnToMonitor(output)
+        | Action::MoveWorkspaceToMonitor(output) => {
+            args.insert("output".into(), output.clone().into());
+        }
+        Action::MoveWindowToMonitorById { id, output } => {
+            args.insert("window_id".into(), (*id as INT).into());
+            args.insert("output".into(), output.clone().into());
+        }
+        Action::SetWindowWidth(change)
+        | Action::SetWindowHeight(change)
+        | Action::SetColumnWidth(change) => {
+            args.insert("change".into(), size_change(change));
+        }
+        Action::SetWindowWidthById { id, change } | Action::SetWindowHeightById { id, change } => {
+            args.insert("window_id".into(), (*id as INT).into());
+            args.insert("change".into(), size_change(change));
+        }
+        Action::SetColumnDisplay(display) => {
+            let display = match display {
+                ColumnDisplay::Normal => "normal",
+                ColumnDisplay::Tabbed => "tabbed",
+            };
+            args.insert("display".into(), display.into());
+        }
+        _ => {}
+    }
+
+    let mut event = Map::new();
+    event.insert("kind".into(), kind.into());
+    event.insert("debug".into(), debug.into());
+    event.insert("args".into(), args.into());
+    event
+}
+
 fn enqueue_action(context: &Arc<Mutex<ApiContext>>, action: Action) -> bool {
     let mut context = context.lock().unwrap();
     if !context.permissions.dispatch || context.commands.len() >= MAX_PENDING_COMMANDS {
@@ -891,6 +1072,28 @@ fn enqueue_action(context: &Arc<Mutex<ApiContext>>, action: Action) -> bool {
     context
         .commands
         .push_back(ScriptCommand::Action { script, action });
+    true
+}
+
+fn enqueue_actions(context: &Arc<Mutex<ApiContext>>, actions: Vec<Action>) -> bool {
+    let mut context = context.lock().unwrap();
+    if !context.permissions.dispatch
+        || actions.is_empty()
+        || actions.len() > MAX_PENDING_COMMANDS.saturating_sub(context.commands.len())
+        || (!context.permissions.spawn
+            && actions
+                .iter()
+                .any(|action| matches!(action, Action::Spawn(_) | Action::SpawnSh(_))))
+    {
+        return false;
+    }
+    let script = context.script.clone();
+    context
+        .commands
+        .extend(actions.into_iter().map(|action| ScriptCommand::Action {
+            script: script.clone(),
+            action,
+        }));
     true
 }
 
@@ -1143,6 +1346,8 @@ fn register_snapshot_properties(engine: &mut Engine) {
     getter!(ScriptWindow, "fullscreen", fullscreen);
     getter!(ScriptWindow, "width", width);
     getter!(ScriptWindow, "height", height);
+    getter!(ScriptWindow, "column_index", column_index);
+    getter!(ScriptWindow, "tile_index", tile_index);
 
     getter!(ScriptWorkspace, "id", id);
     getter!(ScriptWorkspace, "index", index);
@@ -1152,6 +1357,14 @@ fn register_snapshot_properties(engine: &mut Engine) {
     getter!(ScriptWorkspace, "focused", focused);
     getter!(ScriptWorkspace, "urgent", urgent);
     getter!(ScriptWorkspace, "window_ids", window_ids);
+
+    getter!(ScriptColumn, "id", id);
+    getter!(ScriptColumn, "workspace_id", workspace_id);
+    getter!(ScriptColumn, "index", index);
+    getter!(ScriptColumn, "output", output);
+    getter!(ScriptColumn, "width", width);
+    getter!(ScriptColumn, "focused", focused);
+    getter!(ScriptColumn, "window_ids", window_ids);
 
     getter!(ScriptOutput, "name", name);
     getter!(ScriptOutput, "width", width);
@@ -1185,6 +1398,57 @@ fn register_typed_api(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>) {
             .map(|data| Dynamic::from(ScriptOutput { data }))
             .collect()
     });
+
+    let columns_context = Arc::clone(context);
+    engine.register_fn("columns", move |_: ScriptContext| -> Array {
+        snapshot_maps(&columns_context, "columns")
+            .into_iter()
+            .map(|data| Dynamic::from(ScriptColumn { data }))
+            .collect()
+    });
+
+    let column_context = Arc::clone(context);
+    engine.register_fn(
+        "column",
+        move |_: ScriptContext, workspace_id: INT, index: INT| -> Dynamic {
+            snapshot_maps(&column_context, "columns")
+                .into_iter()
+                .find(|data| {
+                    map_int(data, "workspace_id") == workspace_id && map_int(data, "index") == index
+                })
+                .map(|data| Dynamic::from(ScriptColumn { data }))
+                .unwrap_or(Dynamic::UNIT)
+        },
+    );
+
+    let focused_column_context = Arc::clone(context);
+    engine.register_fn("focused_column", move |_: ScriptContext| -> Dynamic {
+        snapshot_maps(&focused_column_context, "columns")
+            .into_iter()
+            .find(|data| map_bool(data, "focused"))
+            .map(|data| Dynamic::from(ScriptColumn { data }))
+            .unwrap_or(Dynamic::UNIT)
+    });
+
+    for (name, key) in [
+        ("materials", "materials"),
+        ("animation_profiles", "animation_profiles"),
+        ("rule_trace", "rule_trace"),
+    ] {
+        let context = Arc::clone(context);
+        engine.register_fn(name, move |_: ScriptContext| -> Array {
+            let context = context.lock().unwrap();
+            if !context.permissions.read_state {
+                return Array::new();
+            }
+            context
+                .state
+                .get(key)
+                .cloned()
+                .and_then(Dynamic::try_cast::<Array>)
+                .unwrap_or_default()
+        });
+    }
 
     let window_context = Arc::clone(context);
     engine.register_fn("window", move |_: ScriptContext, id: INT| -> Dynamic {
@@ -1238,6 +1502,7 @@ fn register_typed_api(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>) {
     );
 
     register_window_actions(engine, context);
+    register_column_actions(engine, context);
     register_compositor_actions(engine, context);
 }
 
@@ -1335,6 +1600,20 @@ fn register_window_actions(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>
                 Action::UnsetWindowUrgent(window.id() as u64)
             };
             enqueue_action(&urgent_context, action)
+        },
+    );
+
+    let material_context = Arc::clone(context);
+    engine.register_fn(
+        "apply_material",
+        move |window: &mut ScriptWindow, material: ImmutableString| -> bool {
+            enqueue_actions(
+                &material_context,
+                vec![
+                    Action::FocusWindow(window.id() as u64),
+                    Action::SetMaterial(material.into_owned()),
+                ],
+            )
         },
     );
 
@@ -1686,7 +1965,203 @@ fn enqueue_window_effect_animation(
     })
 }
 
+fn targeted_column_actions(column: &ScriptColumn, action: Option<Action>) -> Vec<Action> {
+    let mut actions = vec![
+        Action::FocusWorkspace(WorkspaceReference::Id(column.workspace_id() as u64)),
+        Action::FocusColumn(column.index() as usize),
+    ];
+    actions.extend(action);
+    actions
+}
+
+fn register_column_actions(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>) {
+    let focus_context = Arc::clone(context);
+    engine.register_fn("focus", move |column: &mut ScriptColumn| -> bool {
+        enqueue_actions(&focus_context, targeted_column_actions(column, None))
+    });
+
+    let width_context = Arc::clone(context);
+    engine.register_fn(
+        "set_width",
+        move |column: &mut ScriptColumn,
+              change: ImmutableString|
+              -> Result<bool, Box<EvalAltResult>> {
+            let change = SizeChange::from_str(change.as_str()).map_err(|error| {
+                Box::new(EvalAltResult::ErrorRuntime(error.into(), Position::NONE))
+            })?;
+            Ok(enqueue_actions(
+                &width_context,
+                targeted_column_actions(column, Some(Action::SetColumnWidth(change))),
+            ))
+        },
+    );
+
+    let display_context = Arc::clone(context);
+    engine.register_fn(
+        "set_display",
+        move |column: &mut ScriptColumn,
+              display: ImmutableString|
+              -> Result<bool, Box<EvalAltResult>> {
+            let display = match display.as_str() {
+                "normal" => ColumnDisplay::Normal,
+                "tabbed" => ColumnDisplay::Tabbed,
+                value => {
+                    return Err(eval_runtime_error(format!(
+                        "unknown column display mode {value:?}"
+                    )))
+                }
+            };
+            Ok(enqueue_actions(
+                &display_context,
+                targeted_column_actions(column, Some(Action::SetColumnDisplay(display))),
+            ))
+        },
+    );
+
+    for (name, action) in [
+        ("center", Action::CenterColumn),
+        ("toggle_tabbed", Action::ToggleColumnTabbedDisplay),
+        ("expand", Action::ExpandColumnToAvailableWidth),
+        ("move_left", Action::MoveColumnLeft),
+        ("move_right", Action::MoveColumnRight),
+        ("move_to_first", Action::MoveColumnToFirst),
+        ("move_to_last", Action::MoveColumnToLast),
+    ] {
+        let context = Arc::clone(context);
+        engine.register_fn(name, move |column: &mut ScriptColumn| -> bool {
+            enqueue_actions(
+                &context,
+                targeted_column_actions(column, Some(action.clone())),
+            )
+        });
+    }
+
+    let move_index_context = Arc::clone(context);
+    engine.register_fn(
+        "move_to_index",
+        move |column: &mut ScriptColumn, index: INT| -> bool {
+            let Ok(index) = usize::try_from(index) else {
+                return false;
+            };
+            enqueue_actions(
+                &move_index_context,
+                targeted_column_actions(column, Some(Action::MoveColumnToIndex(index))),
+            )
+        },
+    );
+
+    let move_workspace_context = Arc::clone(context);
+    engine.register_fn(
+        "move_to_workspace",
+        move |column: &mut ScriptColumn, workspace: ImmutableString| -> bool {
+            enqueue_actions(
+                &move_workspace_context,
+                targeted_column_actions(
+                    column,
+                    Some(Action::MoveColumnToWorkspace(
+                        WorkspaceReference::Name(workspace.into_owned()),
+                        false,
+                    )),
+                ),
+            )
+        },
+    );
+
+    let move_output_context = Arc::clone(context);
+    engine.register_fn(
+        "move_to_output",
+        move |column: &mut ScriptColumn, output: ImmutableString| -> bool {
+            enqueue_actions(
+                &move_output_context,
+                targeted_column_actions(
+                    column,
+                    Some(Action::MoveColumnToMonitor(output.into_owned())),
+                ),
+            )
+        },
+    );
+
+    let workspace_output_context = Arc::clone(context);
+    engine.register_fn(
+        "move_to_output",
+        move |workspace: &mut ScriptWorkspace, output: ImmutableString| -> bool {
+            enqueue_action(
+                &workspace_output_context,
+                Action::MoveWorkspaceToMonitorByRef {
+                    output_name: output.into_owned(),
+                    reference: WorkspaceReference::Id(workspace.id() as u64),
+                },
+            )
+        },
+    );
+
+    let workspace_index_context = Arc::clone(context);
+    engine.register_fn(
+        "move_to_index",
+        move |workspace: &mut ScriptWorkspace, index: INT| -> bool {
+            let Ok(index) = usize::try_from(index) else {
+                return false;
+            };
+            enqueue_action(
+                &workspace_index_context,
+                Action::MoveWorkspaceToIndexByRef {
+                    new_idx: index,
+                    reference: WorkspaceReference::Id(workspace.id() as u64),
+                },
+            )
+        },
+    );
+
+    let workspace_name_context = Arc::clone(context);
+    engine.register_fn(
+        "set_name",
+        move |workspace: &mut ScriptWorkspace, name: ImmutableString| -> bool {
+            enqueue_action(
+                &workspace_name_context,
+                Action::SetWorkspaceNameByRef {
+                    name: name.into_owned(),
+                    reference: WorkspaceReference::Id(workspace.id() as u64),
+                },
+            )
+        },
+    );
+
+    let workspace_center_context = Arc::clone(context);
+    engine.register_fn(
+        "center_columns",
+        move |workspace: &mut ScriptWorkspace| -> bool {
+            enqueue_actions(
+                &workspace_center_context,
+                vec![
+                    Action::FocusWorkspace(WorkspaceReference::Id(workspace.id() as u64)),
+                    Action::CenterVisibleColumns,
+                ],
+            )
+        },
+    );
+}
+
 fn register_compositor_actions(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>) {
+    let batch_context = Arc::clone(context);
+    engine.register_fn(
+        "batch",
+        move |_: ScriptContext, sources: Array| -> Result<bool, Box<EvalAltResult>> {
+            let mut actions = Vec::with_capacity(sources.len());
+            for source in sources {
+                let Some(source) = source.try_cast::<ImmutableString>() else {
+                    return Err(eval_runtime_error(
+                        "batch entries must be action strings".into(),
+                    ));
+                };
+                let action = niri_config::parse_action(source.as_str()).map_err(|error| {
+                    eval_runtime_error(format!("invalid batch action {source:?}: {error}"))
+                })?;
+                actions.push(action);
+            }
+            Ok(enqueue_actions(&batch_context, actions))
+        },
+    );
+
     let spawn_context = Arc::clone(context);
     engine.register_fn(
         "launch",
@@ -1930,6 +2405,12 @@ impl ScriptWindow {
     fn height(&self) -> INT {
         map_int(&self.data, "height")
     }
+    fn column_index(&self) -> INT {
+        map_int(&self.data, "column_index")
+    }
+    fn tile_index(&self) -> INT {
+        map_int(&self.data, "tile_index")
+    }
 }
 
 impl ScriptWorkspace {
@@ -1953,6 +2434,34 @@ impl ScriptWorkspace {
     }
     fn urgent(&self) -> bool {
         map_bool(&self.data, "urgent")
+    }
+    fn window_ids(&self) -> Array {
+        self.data
+            .get("window_ids")
+            .cloned()
+            .and_then(Dynamic::try_cast::<Array>)
+            .unwrap_or_default()
+    }
+}
+
+impl ScriptColumn {
+    fn id(&self) -> ImmutableString {
+        map_string(&self.data, "id")
+    }
+    fn workspace_id(&self) -> INT {
+        map_int(&self.data, "workspace_id")
+    }
+    fn index(&self) -> INT {
+        map_int(&self.data, "index")
+    }
+    fn output(&self) -> ImmutableString {
+        map_string(&self.data, "output")
+    }
+    fn width(&self) -> rhai::FLOAT {
+        map_float(&self.data, "width")
+    }
+    fn focused(&self) -> bool {
+        map_bool(&self.data, "focused")
     }
     fn window_ids(&self) -> Array {
         self.data
@@ -2019,6 +2528,8 @@ mod tests {
         window.insert("floating".into(), false.into());
         window.insert("width".into(), 800_i64.into());
         window.insert("height".into(), 600_i64.into());
+        window.insert("column_index".into(), 2_i64.into());
+        window.insert("tile_index".into(), 1_i64.into());
 
         let mut state = state();
         state.insert("windows".into(), vec![Dynamic::from(window)].into());
@@ -2036,6 +2547,28 @@ mod tests {
 
         state.insert("workspaces".into(), vec![Dynamic::from(workspace)].into());
         state.insert("outputs".into(), vec![Dynamic::from(output)].into());
+
+        let mut column = Map::new();
+        column.insert("id".into(), "7:2".into());
+        column.insert("workspace_id".into(), 7_i64.into());
+        column.insert("index".into(), 2_i64.into());
+        column.insert("output".into(), "eDP-1".into());
+        column.insert("width".into(), 800.0_f64.into());
+        column.insert("focused".into(), true.into());
+        column.insert("window_ids".into(), vec![Dynamic::from(42_i64)].into());
+        state.insert("columns".into(), vec![Dynamic::from(column)].into());
+        state.insert(
+            "materials".into(),
+            vec![Dynamic::from("glass"), Dynamic::from("paper")].into(),
+        );
+        state.insert(
+            "animation_profiles".into(),
+            vec![Dynamic::from("fast")].into(),
+        );
+        state.insert(
+            "rule_trace".into(),
+            vec![Dynamic::from("[match] browser")].into(),
+        );
         state
     }
 
@@ -2203,6 +2736,170 @@ mod tests {
                     action: Action::FocusMonitor(String::from("eDP-1")),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn columns_expose_niri_shaped_state_and_actions() {
+        let engine = engine_with_script(
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    let column = ctx.focused_column();
+                    if column.id == "7:2" && column.width == 800.0 && column.window_ids[0] == 42 {
+                        column.set_width("60%");
+                        column.set_display("tabbed");
+                    }
+                    let workspace = ctx.workspace(7);
+                    workspace.center_columns();
+                    workspace.move_to_output("DP-1");
+                }
+            "#,
+        );
+        engine.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert_eq!(
+            engine.take_commands(),
+            vec![
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusWorkspace(WorkspaceReference::Id(7)),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusColumn(2),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::SetColumnWidth(SizeChange::SetProportion(60.0)),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusWorkspace(WorkspaceReference::Id(7)),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusColumn(2),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::SetColumnDisplay(ColumnDisplay::Tabbed),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusWorkspace(WorkspaceReference::Id(7)),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::CenterVisibleColumns,
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::MoveWorkspaceToMonitorByRef {
+                        output_name: String::from("DP-1"),
+                        reference: WorkspaceReference::Id(7),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_validates_every_action_before_queueing() {
+        let valid = engine_with_script(
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    ctx.batch(["focus-column 2", "set-column-width \"50%\"", "center-column"]);
+                }
+            "#,
+        );
+        valid.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert_eq!(
+            valid.take_commands(),
+            vec![
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::FocusColumn(2),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::SetColumnWidth(SizeChange::SetProportion(50.0)),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::CenterColumn,
+                },
+            ]
+        );
+
+        let invalid = engine_with_script(
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    ctx.batch(["center-column", "not-an-action"]);
+                }
+            "#,
+        );
+        invalid.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert!(invalid.take_commands().is_empty());
+        assert!(invalid
+            .errors()
+            .iter()
+            .any(|error| error.contains("invalid batch action")));
+    }
+
+    #[test]
+    fn action_events_expose_structured_arguments() {
+        let event = action_event(&Action::MoveWindowToWorkspaceById {
+            window_id: 42,
+            reference: WorkspaceReference::Name(String::from("web")),
+            focus: false,
+        });
+        assert_eq!(map_string(&event, "kind"), "MoveWindowToWorkspaceById");
+        let args = event
+            .get("args")
+            .cloned()
+            .and_then(Dynamic::try_cast::<Map>)
+            .unwrap();
+        assert_eq!(map_int(&args, "window_id"), 42);
+        assert!(!map_bool(&args, "focus"));
+        let workspace = args
+            .get("workspace")
+            .cloned()
+            .and_then(Dynamic::try_cast::<Map>)
+            .unwrap();
+        assert_eq!(map_string(&workspace, "type"), "name");
+        assert_eq!(map_string(&workspace, "value"), "web");
+
+        let event = action_event(&Action::MoveWorkspaceToMonitorByRef {
+            output_name: String::from("DP-1"),
+            reference: WorkspaceReference::Id(7),
+        });
+        let args = event
+            .get("args")
+            .cloned()
+            .and_then(Dynamic::try_cast::<Map>)
+            .unwrap();
+        assert_eq!(map_string(&args, "output"), "DP-1");
+        let workspace = args
+            .get("workspace")
+            .cloned()
+            .and_then(Dynamic::try_cast::<Map>)
+            .unwrap();
+        assert_eq!(map_string(&workspace, "type"), "id");
+        assert_eq!(map_int(&workspace, "value"), 7);
+    }
+
+    #[test]
+    fn scripts_can_inspect_profiles_rules_and_emit_trace() {
+        let engine = engine_with_script(
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    ctx.trace(`${ctx.materials()[0]}:${ctx.animation_profiles()[0]}:${ctx.rule_trace()[0]}`);
+                }
+            "#,
+        );
+        engine.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert_eq!(
+            engine.traces(),
+            vec![String::from("test: glass:fast:[match] browser")]
         );
     }
 

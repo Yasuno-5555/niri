@@ -792,16 +792,7 @@ impl State {
             && !self.niri.safe_mode_active
             && self.niri.script_engine.is_enabled()
         {
-            let debug = format!("{action:?}");
-            let kind = debug
-                .split(['(', '{'])
-                .next()
-                .unwrap_or(debug.as_str())
-                .trim()
-                .to_owned();
-            let mut event = rhai::Map::new();
-            event.insert("kind".into(), kind.into());
-            event.insert("debug".into(), debug.into());
+            let event = crate::liquid::script_engine::action_event(&action);
             let state = self.niri.script_state();
             if self
                 .niri

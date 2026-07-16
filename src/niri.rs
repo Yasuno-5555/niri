@@ -5197,6 +5197,15 @@ impl Niri {
     pub(crate) fn script_state(&self) -> rhai::Map {
         use crate::utils::with_toplevel_role;
 
+        struct ColumnSnapshot {
+            workspace_id: u64,
+            index: usize,
+            output: String,
+            width: f64,
+            focused: bool,
+            window_ids: rhai::Array,
+        }
+
         let mut state = rhai::Map::new();
         state.insert("safe_mode".into(), self.safe_mode_active.into());
         state.insert(
@@ -5226,6 +5235,7 @@ impl Niri {
         state.insert("focused_window".into(), focused.into());
 
         let mut windows = rhai::Array::new();
+        let mut columns: Vec<ColumnSnapshot> = Vec::new();
         self.layout
             .with_windows(|mapped, output, workspace_id, window_layout| {
                 let mut window = rhai::Map::new();
@@ -5272,9 +5282,64 @@ impl Niri {
                     "height".into(),
                     (window_layout.window_size.1 as rhai::INT).into(),
                 );
+                let (column_index, tile_index) = window_layout
+                    .pos_in_scrolling_layout
+                    .map(|(column, tile)| (column as rhai::INT, tile as rhai::INT))
+                    .unwrap_or_default();
+                window.insert("column_index".into(), column_index.into());
+                window.insert("tile_index".into(), tile_index.into());
+
+                if let (Some(workspace_id), Some((column_index, _))) =
+                    (workspace_id, window_layout.pos_in_scrolling_layout)
+                {
+                    let workspace_id = workspace_id.get();
+                    let position = columns.iter().position(|column| {
+                        column.workspace_id == workspace_id && column.index == column_index
+                    });
+                    let position = position.unwrap_or_else(|| {
+                        columns.push(ColumnSnapshot {
+                            workspace_id,
+                            index: column_index,
+                            output: output.map(Output::name).unwrap_or_default(),
+                            width: 0.0,
+                            focused: false,
+                            window_ids: rhai::Array::new(),
+                        });
+                        columns.len() - 1
+                    });
+                    let column = &mut columns[position];
+                    column.width = column.width.max(window_layout.tile_size.0);
+                    column.focused |= mapped.is_focused();
+                    column
+                        .window_ids
+                        .push((mapped.id().get() as rhai::INT).into());
+                }
                 windows.push(window.into());
             });
         state.insert("windows".into(), windows.into());
+
+        columns.sort_by_key(|column| (column.workspace_id, column.index));
+        let columns: rhai::Array = columns
+            .into_iter()
+            .map(|column| {
+                let mut value = rhai::Map::new();
+                value.insert(
+                    "id".into(),
+                    format!("{}:{}", column.workspace_id, column.index).into(),
+                );
+                value.insert(
+                    "workspace_id".into(),
+                    (column.workspace_id as rhai::INT).into(),
+                );
+                value.insert("index".into(), (column.index as rhai::INT).into());
+                value.insert("output".into(), column.output.into());
+                value.insert("width".into(), column.width.into());
+                value.insert("focused".into(), column.focused.into());
+                value.insert("window_ids".into(), column.window_ids.into());
+                value.into()
+            })
+            .collect();
+        state.insert("columns".into(), columns.into());
 
         let focused_workspace_id = self
             .layout
@@ -5355,6 +5420,26 @@ impl Niri {
         }
         state.insert("outputs".into(), outputs.into());
 
+        let rule_trace: rhai::Array = self
+            .layout
+            .focus()
+            .map(|mapped| {
+                let (app_id, title) = with_toplevel_role(mapped.toplevel(), |role| {
+                    (role.app_id.clone(), role.title.clone())
+                });
+                self.rule_engine
+                    .trace(
+                        niri_config::RuleTarget::Window,
+                        app_id.as_deref(),
+                        title.as_deref(),
+                    )
+                    .into_iter()
+                    .map(rhai::Dynamic::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        state.insert("rule_trace".into(), rule_trace.into());
+
         let config = self.config.borrow();
         state.insert(
             "animation_profile".into(),
@@ -5365,6 +5450,18 @@ impl Niri {
             "performance_profile".into(),
             Self::performance_profile_label(&config).into(),
         );
+        let materials: rhai::Array = config
+            .materials
+            .iter()
+            .map(|material| material.name.clone().into())
+            .collect();
+        state.insert("materials".into(), materials.into());
+        let animation_profiles: rhai::Array = config
+            .animation_profiles
+            .iter()
+            .map(|profile| profile.name.clone().into())
+            .collect();
+        state.insert("animation_profiles".into(), animation_profiles.into());
         drop(config);
 
         let capabilities: rhai::Array = self

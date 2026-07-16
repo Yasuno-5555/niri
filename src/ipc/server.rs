@@ -619,6 +619,14 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                             lines.extend(errors);
                         }
                     }
+                    niri_ipc::ScriptsAction::Trace => {
+                        let traces = state.niri.script_engine.traces();
+                        if traces.is_empty() {
+                            lines.push("no script trace messages".into());
+                        } else {
+                            lines.extend(traces);
+                        }
+                    }
                 }
                 let _ = tx.send_blocking(lines);
             });

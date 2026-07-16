@@ -134,24 +134,43 @@ active compositor state changes.
 The context exposes immutable snapshots with methods that queue actions against stable ids:
 
 - `ctx.windows()`, `ctx.window(id)`, `ctx.focused_window()`
+- `ctx.columns()`, `ctx.column(workspace_id, index)`, `ctx.focused_column()`
 - `ctx.workspaces()`, `ctx.workspace(name)`, `ctx.workspace(id)`
 - `ctx.outputs()`, `ctx.output(name)`
+- `ctx.materials()`, `ctx.animation_profiles()`, `ctx.rule_trace()`
 - `ctx.focus_workspace(name)`, `ctx.focus_output(name)`
 - `ctx.toggle_overview()`, `ctx.toggle_special_workspace(name)`
 - `ctx.set_animation_profile(name)`, `ctx.set_material(name)`
+- `ctx.batch([action, ...])` to validate a sequence before queueing it
 - `ctx.launch([program, arg, ...])`, `ctx.launch_sh(command)` when `allow-spawn` is configured
 
 A `Window` exposes `id`, `title`, `app_id`, `pid`, `workspace_id`, `output`, `focused`, `floating`,
-`urgent`, `fullscreen`, `width`, and `height`. Its operations are:
+`urgent`, `fullscreen`, `width`, `height`, `column_index`, and `tile_index`. Column and tile indices
+are one-based; both are zero for floating windows. Its operations are:
 
 - `focus()`, `close()`, `center()`, `toggle_fullscreen()`, `toggle_floating()`
 - `set_floating(bool)`, `set_urgent(bool)`
 - `move_to_workspace(name)`, `move_to_output(name)`
 - `set_width(change)`, `set_height(change)`, using niri sizes such as `640`, `50%`, or `+10%`
+- `apply_material(name)`
 
 A `Workspace` exposes `id`, `index`, `name`, `output`, `active`, `focused`, `urgent`, `window_ids`
-and `focus()`. An `Output` exposes `name`, `width`, `height`, `scale`, `focused`, `workspace` and
-`focus()`.
+and supports `focus()`, `move_to_output(name)`, `move_to_index(index)`, `set_name(name)`, and
+`center_columns()`. An `Output` exposes `name`, `width`, `height`, `scale`, `focused`, `workspace`
+and `focus()`.
+
+A `Column` exposes `id`, `workspace_id`, `index`, `output`, `width`, `focused`, and `window_ids`.
+Its operations follow niri's scrolling layout vocabulary:
+
+- `focus()`, `center()`, `expand()`, `toggle_tabbed()`
+- `set_width(change)`, `set_display("normal" | "tabbed")`
+- `move_left()`, `move_right()`, `move_to_first()`, `move_to_last()`, `move_to_index(index)`
+- `move_to_workspace(name)`, `move_to_output(name)`
+
+Column snapshots and indices can become stale after a layout action, so fetch the column again
+before a later, separately scheduled operation. Targeted column operations are compiled into
+existing niri actions: they focus the snapshot's workspace and column, then perform the requested
+operation. This keeps scripts inside niri's layout invariants instead of exposing raw coordinates.
 
 Outputs also support runtime configuration through the existing transient-output path:
 
@@ -175,6 +194,14 @@ These changes are runtime overrides and are not written back to `config.rhai` or
 
 ```rhai
 fn on_key(event, state, ctx) {
+    if event.pressed && event.mod && event.key == "F11" {
+        let column = ctx.focused_column();
+        if column != () {
+            column.set_width("60%");
+            column.set_display("tabbed");
+        }
+        return true;
+    }
     if event.pressed && event.mod && event.key == "F12" {
         return "toggle-overview";
     }
@@ -201,9 +228,14 @@ run synchronously, so expensive loops should not be used there.
 
 `before_action(event, state, ctx)` intercepts every compositor `Action` after the lock-screen
 guard and before it runs. `event.kind` is the Rust action variant name and `event.debug` contains
-its complete debug representation. It has the same return contract as `on_key`: return `true` to
-cancel, an action string to replace, or `false`/`()` to continue. Actions queued by scripts bypass
-this hook once, which prevents replacement loops.
+its complete debug representation. Common argument-bearing actions also expose typed values in
+`event.args`, including workspace references, window ids, output names, sizes, and profile names.
+It has the same return contract as `on_key`: return `true` to cancel, an action string to replace,
+or `false`/`()` to continue. Actions queued by scripts bypass this hook once, which prevents
+replacement loops.
+
+`ctx.batch()` parses and validates every action before any are queued, then queues them
+consecutively. The compositor still executes the actions in order; it is not a rollback transaction.
 
 ## Timers
 
@@ -291,5 +323,6 @@ Scripts may queue at most 64 commands at a time, HUD messages are limited to 512
 invocation is limited to 10,000 Rhai operations. Spawning processes is denied by the default script
 permissions. Safe mode suppresses script execution and drops queued script commands.
 
-Use `niri msg scripts list`, `niri msg scripts reload`, and `niri msg scripts errors` to inspect the
-engine. The errors command includes both compile errors and recent runtime or action-dispatch errors.
+Use `ctx.trace(message)` for bounded diagnostic logging. `niri msg scripts trace` shows recent trace
+messages. `niri msg scripts list`, `niri msg scripts reload`, and `niri msg scripts errors` inspect
+the engine; the errors command includes compile errors and recent runtime or action-dispatch errors.

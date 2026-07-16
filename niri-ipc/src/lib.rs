@@ -139,7 +139,7 @@ pub enum Request {
     Inspect,
     /// Trace which rules matched for the focused window.
     TraceRules,
-    /// Manage scripts (list, reload, errors).
+    /// Manage scripts (list, reload, errors, trace).
     Scripts {
         /// The script action to perform.
         #[serde(default)]
@@ -202,6 +202,8 @@ pub enum ScriptsAction {
     Reload,
     /// Show the last errors reported by the scripting engine.
     Errors,
+    /// Show recent trace messages emitted by scripts.
+    Trace,
 }
 
 /// Active viewport of a linked compositor node.
