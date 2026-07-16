@@ -371,13 +371,22 @@ fn default_config_path() -> Option<PathBuf> {
         return None;
     };
 
-    let mut path = dirs.config_dir().to_owned();
-    path.push("config.kdl");
-    Some(path)
+    let directory = dirs.config_dir();
+    let rhai = directory.join("config.rhai");
+    if rhai.exists() {
+        Some(rhai)
+    } else {
+        Some(directory.join("config.kdl"))
+    }
 }
 
 fn system_config_path() -> PathBuf {
-    PathBuf::from("/etc/niri/config.kdl")
+    let rhai = PathBuf::from("/etc/niri/config.rhai");
+    if rhai.exists() {
+        rhai
+    } else {
+        PathBuf::from("/etc/niri/config.kdl")
+    }
 }
 
 fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {

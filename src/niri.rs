@@ -345,6 +345,8 @@ pub struct Niri {
     pub seat: Seat<State>,
     /// Scancodes of the keys to suppress.
     pub suppressed_keys: HashSet<Keycode>,
+    /// Keys captured by a synchronous Rhai `on_key` policy.
+    pub script_suppressed_keys: HashSet<Keycode>,
     /// Button codes of the mouse buttons to suppress.
     pub suppressed_buttons: HashSet<u32>,
     pub bind_cooldown_timers: HashMap<Key, RegistrationToken>,
@@ -397,6 +399,7 @@ pub struct Niri {
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
     pub gesture_swipe_cumulative: Option<(f64, f64)>,
     pub gesture_edge_swipe: Option<GestureEdgeSwipe>,
+    pub script_gesture_captured: bool,
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -441,6 +444,9 @@ pub struct Niri {
 
     /// Rhai script engine.
     pub script_engine: crate::liquid::script_engine::ScriptEngine,
+
+    /// Last workspace observed by the scripting layer, for lifecycle events.
+    script_last_workspace: Option<(WorkspaceId, Option<String>)>,
 
     /// Performance budget manager for adaptive quality.
     pub performance_budget: crate::liquid::performance_budget::PerformanceBudgetManager,
@@ -898,6 +904,135 @@ impl State {
                             source: format!("script:{script}"),
                         },
                     );
+                }
+                ScriptCommand::Action { script, action } => {
+                    let action_id = format!("{action:?}");
+                    self.do_action(action, false);
+                    self.niri.state_bus.publish(
+                        crate::liquid::state_bus::LiquidEvent::ActionDispatched {
+                            action_id,
+                            source: format!("script:{script}"),
+                        },
+                    );
+                }
+                ScriptCommand::ScheduleTimer {
+                    script,
+                    name,
+                    delay,
+                    repeat,
+                } => self
+                    .niri
+                    .script_engine
+                    .schedule_timer(script, name, delay, repeat),
+                ScriptCommand::CancelTimer { script, name } => {
+                    self.niri.script_engine.cancel_timer(&script, &name);
+                }
+                ScriptCommand::Output {
+                    script,
+                    output,
+                    change,
+                } => {
+                    use crate::liquid::script_engine::ScriptOutputChange;
+                    let action = match change {
+                        ScriptOutputChange::Enabled(true) => niri_ipc::OutputAction::On,
+                        ScriptOutputChange::Enabled(false) => niri_ipc::OutputAction::Off,
+                        ScriptOutputChange::Scale(scale) => niri_ipc::OutputAction::Scale {
+                            scale: niri_ipc::ScaleToSet::Specific(scale),
+                        },
+                        ScriptOutputChange::AutoScale => niri_ipc::OutputAction::Scale {
+                            scale: niri_ipc::ScaleToSet::Automatic,
+                        },
+                        ScriptOutputChange::Position(x, y) => niri_ipc::OutputAction::Position {
+                            position: niri_ipc::PositionToSet::Specific(
+                                niri_ipc::ConfiguredPosition { x, y },
+                            ),
+                        },
+                        ScriptOutputChange::AutoPosition => niri_ipc::OutputAction::Position {
+                            position: niri_ipc::PositionToSet::Automatic,
+                        },
+                        ScriptOutputChange::Mode {
+                            width,
+                            height,
+                            refresh,
+                        } => niri_ipc::OutputAction::Mode {
+                            mode: niri_ipc::ModeToSet::Specific(niri_ipc::ConfiguredMode {
+                                width,
+                                height,
+                                refresh,
+                            }),
+                        },
+                        ScriptOutputChange::Vrr { enabled, on_demand } => {
+                            niri_ipc::OutputAction::Vrr {
+                                vrr: niri_ipc::VrrToSet {
+                                    vrr: enabled,
+                                    on_demand,
+                                },
+                            }
+                        }
+                        ScriptOutputChange::Transform(transform) => {
+                            let transform = match transform.as_str() {
+                                "normal" => niri_ipc::Transform::Normal,
+                                "90" => niri_ipc::Transform::_90,
+                                "180" => niri_ipc::Transform::_180,
+                                "270" => niri_ipc::Transform::_270,
+                                "flipped" => niri_ipc::Transform::Flipped,
+                                "flipped-90" => niri_ipc::Transform::Flipped90,
+                                "flipped-180" => niri_ipc::Transform::Flipped180,
+                                "flipped-270" => niri_ipc::Transform::Flipped270,
+                                _ => {
+                                    self.niri.script_engine.record_error(format!(
+                                        "{script}: invalid output transform '{transform}'"
+                                    ));
+                                    continue;
+                                }
+                            };
+                            niri_ipc::OutputAction::Transform { transform }
+                        }
+                        ScriptOutputChange::MaxBpc(max_bpc) => {
+                            let max_bpc = match max_bpc {
+                                6 => niri_ipc::MaxBpc::_6,
+                                8 => niri_ipc::MaxBpc::_8,
+                                10 => niri_ipc::MaxBpc::_10,
+                                12 => niri_ipc::MaxBpc::_12,
+                                14 => niri_ipc::MaxBpc::_14,
+                                16 => niri_ipc::MaxBpc::_16,
+                                _ => unreachable!(),
+                            };
+                            niri_ipc::OutputAction::MaxBpc { max_bpc }
+                        }
+                    };
+                    self.apply_transient_output_config(&output, action);
+                }
+                ScriptCommand::WindowEffect {
+                    script,
+                    window_id,
+                    parameter,
+                    value,
+                } => {
+                    use crate::liquid::script_engine::ScriptEffectValue;
+                    let mut found = false;
+                    let mut applied = false;
+                    self.niri.layout.with_windows_mut(|window, _| {
+                        if window.id().get() != window_id {
+                            return;
+                        }
+                        found = true;
+                        applied = match value {
+                            ScriptEffectValue::Bool(value) => {
+                                window.set_script_effect_bool(&parameter, value)
+                            }
+                            ScriptEffectValue::Number(value) => {
+                                window.set_script_effect_number(&parameter, value)
+                            }
+                        };
+                    });
+                    if !found || !applied {
+                        self.niri.script_engine.record_error(format!(
+                            "{script}: cannot set effect '{parameter}' on window {window_id}"
+                        ));
+                    } else {
+                        self.niri.queue_redraw_all();
+                    }
                 }
             }
         }
@@ -1518,7 +1653,22 @@ impl State {
             }
 
             self.niri.keyboard_focus.clone_from(&focus);
+            let focus_metadata = focus
+                .surface()
+                .and_then(|surface| self.niri.layout.find_window_and_output(surface))
+                .map(|(mapped, _)| {
+                    with_toplevel_role(mapped.toplevel(), |role| {
+                        (role.app_id.clone(), role.title.clone())
+                    })
+                })
+                .unwrap_or_default();
             keyboard.set_focus(self, focus.into_surface(), SERIAL_COUNTER.next_serial());
+            self.niri
+                .state_bus
+                .publish(crate::liquid::state_bus::LiquidEvent::FocusChanged {
+                    app_id: focus_metadata.0,
+                    title: focus_metadata.1,
+                });
 
             // FIXME: can be more granular.
             self.niri.queue_redraw_all();
@@ -2800,6 +2950,7 @@ impl Niri {
             popups: PopupManager::default(),
             popup_grab: None,
             suppressed_keys: HashSet::new(),
+            script_suppressed_keys: HashSet::new(),
             suppressed_buttons: HashSet::new(),
             bind_cooldown_timers: HashMap::new(),
             bind_repeat_timer: Option::default(),
@@ -2836,6 +2987,7 @@ impl Niri {
             tablet_cursor_location: None,
             gesture_swipe_cumulative: None,
             gesture_edge_swipe: None,
+            script_gesture_captured: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),
@@ -2866,6 +3018,7 @@ impl Niri {
             overlay_manager: crate::liquid::overlay::OverlayManager::new(),
             rule_engine,
             script_engine,
+            script_last_workspace: None,
             performance_budget,
             last_frame_time: None,
 
@@ -4963,7 +5116,9 @@ impl Niri {
         }
     }
 
-    fn script_state(&self) -> rhai::Map {
+    pub(crate) fn script_state(&self) -> rhai::Map {
+        use crate::utils::with_toplevel_role;
+
         let mut state = rhai::Map::new();
         state.insert("safe_mode".into(), self.safe_mode_active.into());
         state.insert(
@@ -4991,6 +5146,136 @@ impl Niri {
             focused.insert("floating".into(), window.is_floating().into());
         }
         state.insert("focused_window".into(), focused.into());
+
+        let mut windows = rhai::Array::new();
+        self.layout
+            .with_windows(|mapped, output, workspace_id, window_layout| {
+                let mut window = rhai::Map::new();
+                window.insert("id".into(), (mapped.id().get() as rhai::INT).into());
+                let (app_id, title) = with_toplevel_role(mapped.toplevel(), |role| {
+                    (
+                        role.app_id.clone().unwrap_or_default(),
+                        role.title.clone().unwrap_or_default(),
+                    )
+                });
+                window.insert("app_id".into(), app_id.into());
+                window.insert("title".into(), title.into());
+                window.insert(
+                    "pid".into(),
+                    mapped
+                        .credentials()
+                        .map(|credentials| credentials.pid as rhai::INT)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                window.insert(
+                    "workspace_id".into(),
+                    workspace_id
+                        .map(|id| id.get() as rhai::INT)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                window.insert(
+                    "output".into(),
+                    output.map(Output::name).unwrap_or_default().into(),
+                );
+                window.insert("focused".into(), mapped.is_focused().into());
+                window.insert("floating".into(), mapped.is_floating().into());
+                window.insert("urgent".into(), mapped.is_urgent().into());
+                window.insert(
+                    "fullscreen".into(),
+                    mapped.sizing_mode().is_fullscreen().into(),
+                );
+                window.insert(
+                    "width".into(),
+                    (window_layout.window_size.0 as rhai::INT).into(),
+                );
+                window.insert(
+                    "height".into(),
+                    (window_layout.window_size.1 as rhai::INT).into(),
+                );
+                windows.push(window.into());
+            });
+        state.insert("windows".into(), windows.into());
+
+        let focused_workspace_id = self
+            .layout
+            .active_workspace()
+            .map(|workspace| workspace.id());
+        let mut workspaces = rhai::Array::new();
+        for (monitor, index, workspace) in self.layout.workspaces() {
+            let mut value = rhai::Map::new();
+            value.insert("id".into(), (workspace.id().get() as rhai::INT).into());
+            value.insert("index".into(), ((index + 1) as rhai::INT).into());
+            value.insert(
+                "name".into(),
+                workspace.name().cloned().unwrap_or_default().into(),
+            );
+            value.insert(
+                "output".into(),
+                monitor
+                    .map(|monitor| monitor.output_name().clone())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            value.insert(
+                "active".into(),
+                monitor
+                    .is_some_and(|monitor| monitor.active_workspace_idx() == index)
+                    .into(),
+            );
+            value.insert(
+                "focused".into(),
+                (focused_workspace_id == Some(workspace.id())).into(),
+            );
+            value.insert("urgent".into(), workspace.is_urgent().into());
+            let window_ids: rhai::Array = workspace
+                .windows()
+                .map(|window| (window.id().get() as rhai::INT).into())
+                .collect();
+            value.insert("window_ids".into(), window_ids.into());
+            workspaces.push(value.into());
+        }
+        state.insert("workspaces".into(), workspaces.into());
+
+        let active_output = self.layout.active_output();
+        let mut outputs = rhai::Array::new();
+        for monitor in self.layout.monitors() {
+            let output = monitor.output();
+            let geometry = self.global_space.output_geometry(output);
+            let mut value = rhai::Map::new();
+            value.insert("name".into(), output.name().into());
+            value.insert(
+                "width".into(),
+                geometry
+                    .map(|geometry| geometry.size.w as rhai::INT)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            value.insert(
+                "height".into(),
+                geometry
+                    .map(|geometry| geometry.size.h as rhai::INT)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            value.insert(
+                "scale".into(),
+                output.current_scale().fractional_scale().into(),
+            );
+            value.insert("focused".into(), (active_output == Some(output)).into());
+            value.insert(
+                "workspace".into(),
+                monitor
+                    .active_workspace_ref()
+                    .name()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into(),
+            );
+            outputs.push(value.into());
+        }
+        state.insert("outputs".into(), outputs.into());
 
         let config = self.config.borrow();
         state.insert(
@@ -5044,6 +5329,22 @@ impl Niri {
         // Check quality changes from the performance budget manager.
         if let Some(level) = self.performance_budget.quality_just_changed() {
             self.mode_hud.trigger(format!("QUALITY · {}", level.name()));
+        }
+
+        let workspace = self
+            .layout
+            .active_workspace()
+            .map(|workspace| (workspace.id(), workspace.name().cloned()));
+        if workspace != self.script_last_workspace {
+            self.script_last_workspace.clone_from(&workspace);
+            self.state_bus
+                .publish(crate::liquid::state_bus::LiquidEvent::WorkspaceChanged {
+                    name: workspace.and_then(|(_, name)| name),
+                });
+        }
+
+        for event in self.script_engine.take_due_timer_events() {
+            self.state_bus.publish(event);
         }
 
         // Drain StateBus events and feed Mode HUD + ScriptEngine.

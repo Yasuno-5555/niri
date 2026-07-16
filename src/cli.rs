@@ -13,7 +13,8 @@ use crate::utils::version;
 #[command(subcommand_value_name = "SUBCOMMAND")]
 #[command(subcommand_help_heading = "Subcommands")]
 pub struct Cli {
-    /// Path to config file (default: `$XDG_CONFIG_HOME/niri/config.kdl`).
+    /// Path to a KDL or Rhai config file (default: `config.rhai` when present, otherwise
+    /// `$XDG_CONFIG_HOME/niri/config.kdl`).
     ///
     /// This can also be set with the `NIRI_CONFIG` environment variable. If both are set, the
     /// command line argument takes precedence.
@@ -54,7 +55,8 @@ pub enum Sub {
     },
     /// Validate the config file.
     Validate {
-        /// Path to config file (default: `$XDG_CONFIG_HOME/niri/config.kdl`).
+        /// Path to a KDL or Rhai config file (default: `config.rhai` when present, otherwise
+        /// `$XDG_CONFIG_HOME/niri/config.kdl`).
         ///
         /// This can also be set with the `NIRI_CONFIG` environment variable. If both are set, the
         /// command line argument takes precedence.

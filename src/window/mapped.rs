@@ -424,6 +424,43 @@ impl Mapped {
         }
     }
 
+    pub fn set_script_effect_bool(&mut self, parameter: &str, value: bool) -> bool {
+        match parameter.replace('_', "-").as_str() {
+            "xray" => self.rules.background_effect.xray = Some(value),
+            "blur" => self.rules.background_effect.blur = Some(value),
+            "liquid" => self.rules.background_effect.liquid = Some(value),
+            "foreground-liquid" => self.rules.background_effect.foreground_liquid = Some(value),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn set_script_effect_number(&mut self, parameter: &str, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let value = value.clamp(0.0, 1000.0);
+        match parameter.replace('_', "-").as_str() {
+            "noise" => self.rules.background_effect.noise = Some(value),
+            "saturation" => self.rules.background_effect.saturation = Some(value),
+            "refraction" => self.rules.background_effect.refraction = Some(value),
+            "edge-highlight" => self.rules.background_effect.edge_highlight = Some(value),
+            "specular" => self.rules.background_effect.specular = Some(value),
+            "chromatic-aberration" => {
+                self.rules.background_effect.chromatic_aberration = Some(value)
+            }
+            "foreground-refraction" => {
+                self.rules.background_effect.foreground_refraction = Some(value)
+            }
+            "foreground-chromatic-aberration" => {
+                self.rules.background_effect.foreground_chromatic_aberration = Some(value)
+            }
+            "bloom" => self.rules.background_effect.bloom = Some(value),
+            _ => return false,
+        }
+        true
+    }
+
     pub fn set_gesture_progress(&mut self, progress: f64, map: &niri_config::GestureProgressMap) {
         // Cancel any pending animation — live tracking takes priority.
         self.gesture_progress_effect = Some(GestureProgressEffect {

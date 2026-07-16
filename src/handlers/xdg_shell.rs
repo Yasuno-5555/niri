@@ -45,7 +45,8 @@ use crate::layout::ActivateWindow;
 use crate::niri::{CastTarget, PopupGrabState, State};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
-    get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state, ResizeEdge,
+    get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state,
+    with_toplevel_role, ResizeEdge,
 };
 use crate::window::{InitialConfigureState, ResolvedWindowRules, Unmapped, WindowRef};
 
@@ -843,6 +844,13 @@ impl XdgShellHandler for State {
         let output = output.cloned();
 
         let id = mapped.id();
+        let closed_event = with_toplevel_role(mapped.toplevel(), |role| {
+            crate::liquid::state_bus::LiquidEvent::WindowClosed {
+                id: id.get(),
+                app_id: role.app_id.clone(),
+                title: role.title.clone(),
+            }
+        });
         self.niri
             .stop_casts_for_target(CastTarget::Window { id: id.get() });
 
@@ -861,6 +869,7 @@ impl XdgShellHandler for State {
 
         self.niri.window_mru_ui.remove_window(id);
         self.niri.layout.remove_window(&window, transaction.clone());
+        self.niri.state_bus.publish(closed_event);
 
         let surface = surface.wl_surface();
         // This check is necessary because implicit resource destruction is done with

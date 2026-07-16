@@ -23,7 +23,7 @@ use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::utils::{is_mapped, send_scale_transform};
+use crate::utils::{is_mapped, send_scale_transform, with_toplevel_role};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
@@ -199,6 +199,13 @@ impl CompositorHandler for State {
                         let config = self.niri.config.borrow();
                         Mapped::new(window, rules, hook, &config)
                     };
+                    let opened_event = with_toplevel_role(mapped.toplevel(), |role| {
+                        crate::liquid::state_bus::LiquidEvent::WindowOpened {
+                            id: mapped.id().get(),
+                            app_id: role.app_id.clone(),
+                            title: role.title.clone(),
+                        }
+                    });
                     let window = mapped.window.clone();
 
                     let target = if let Some(p) = &parent {
@@ -221,6 +228,7 @@ impl CompositorHandler for State {
                         activate,
                     );
                     let output = output.cloned();
+                    self.niri.state_bus.publish(opened_event);
 
                     // The window state cannot contain Fullscreen and Maximized at once. Therefore,
                     // if the window ended up fullscreen, then we only know that it is also
@@ -265,6 +273,13 @@ impl CompositorHandler for State {
                 let output = output.cloned();
 
                 let id = mapped.id();
+                let closed_event = with_toplevel_role(mapped.toplevel(), |role| {
+                    crate::liquid::state_bus::LiquidEvent::WindowClosed {
+                        id: id.get(),
+                        app_id: role.app_id.clone(),
+                        title: role.title.clone(),
+                    }
+                });
 
                 // This is a commit of a previously-mapped toplevel.
                 let is_mapped = is_mapped(surface);
@@ -296,6 +311,7 @@ impl CompositorHandler for State {
 
                     self.niri.window_mru_ui.remove_window(id);
                     self.niri.layout.remove_window(&window, transaction.clone());
+                    self.niri.state_bus.publish(closed_event);
                     self.add_default_dmabuf_pre_commit_hook(surface);
 
                     // If this is the only instance, then this transaction will complete

@@ -42,6 +42,7 @@ pub mod liquid;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
+pub mod rhai_config;
 pub mod utils;
 pub mod window_rule;
 pub mod workspace;
@@ -601,6 +602,13 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> ConfigParseResult<Self, miette::Report> {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "rhai")
+        {
+            return rhai_config::load(path);
+        }
+
         let contents = match fs::read_to_string(path) {
             Ok(x) => x,
             Err(err) => {

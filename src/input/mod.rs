@@ -600,6 +600,50 @@ impl State {
                     this.niri.screenshot_ui.set_space_down(pressed);
                 }
 
+                if !this.niri.safe_mode_active && this.niri.script_engine.is_enabled() {
+                    let mut script_event = rhai::Map::new();
+                    script_event.insert("kind".into(), "Key".into());
+                    script_event.insert(
+                        "key".into(),
+                        smithay::input::keyboard::xkb::keysym_get_name(modified).into(),
+                    );
+                    script_event.insert(
+                        "raw_key".into(),
+                        raw.map(smithay::input::keyboard::xkb::keysym_get_name)
+                            .unwrap_or_default()
+                            .into(),
+                    );
+                    script_event.insert("pressed".into(), pressed.into());
+                    script_event.insert("ctrl".into(), modifiers.contains(Modifiers::CTRL).into());
+                    script_event
+                        .insert("shift".into(), modifiers.contains(Modifiers::SHIFT).into());
+                    script_event.insert("alt".into(), modifiers.contains(Modifiers::ALT).into());
+                    script_event
+                        .insert("super".into(), modifiers.contains(Modifiers::SUPER).into());
+                    script_event.insert(
+                        "mod".into(),
+                        modifiers.contains(mod_key.to_modifiers()).into(),
+                    );
+
+                    let script_state = this.niri.script_state();
+                    let consumed = this.niri.script_engine.dispatch_input_policy(
+                        "on_key",
+                        script_event,
+                        &script_state,
+                    );
+                    let was_suppressed = if pressed {
+                        false
+                    } else {
+                        this.niri.script_suppressed_keys.remove(&key_code)
+                    };
+                    if consumed || was_suppressed {
+                        if pressed {
+                            this.niri.script_suppressed_keys.insert(key_code);
+                        }
+                        return FilterResult::Intercept(None);
+                    }
+                }
+
                 let res = {
                     let config = this.niri.config.borrow();
                     let bindings =
@@ -4087,6 +4131,23 @@ impl State {
         let fingers = event.fingers();
         let fingers_u8 = u8::try_from(fingers).ok();
 
+        let mut script_event = rhai::Map::new();
+        script_event.insert("kind".into(), "Gesture".into());
+        script_event.insert("gesture".into(), "swipe".into());
+        script_event.insert("phase".into(), "begin".into());
+        script_event.insert("fingers".into(), (fingers as rhai::INT).into());
+        let script_state = self.niri.script_state();
+        if !self.niri.safe_mode_active
+            && self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            )
+        {
+            self.niri.script_gesture_captured = true;
+            return;
+        }
+
         if fingers >= 3 {
             if let Some(output) = self.niri.output_under_cursor() {
                 let pointer = self.niri.seat.get_pointer().unwrap();
@@ -4182,6 +4243,22 @@ impl State {
 
         let uninverted_delta_x = delta_x;
         let uninverted_delta_y = delta_y;
+
+        if self.niri.script_gesture_captured {
+            let mut script_event = rhai::Map::new();
+            script_event.insert("kind".into(), "Gesture".into());
+            script_event.insert("gesture".into(), "swipe".into());
+            script_event.insert("phase".into(), "update".into());
+            script_event.insert("delta_x".into(), uninverted_delta_x.into());
+            script_event.insert("delta_y".into(), uninverted_delta_y.into());
+            let script_state = self.niri.script_state();
+            self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            );
+            return;
+        }
 
         let device = event.device();
         if let Some(device) = (&device as &dyn Any).downcast_ref::<input::Device>() {
@@ -4318,6 +4395,22 @@ impl State {
     fn on_gesture_swipe_end<I: InputBackend>(&mut self, event: I::GestureSwipeEndEvent) {
         self.niri.gesture_swipe_cumulative = None;
 
+        if self.niri.script_gesture_captured {
+            self.niri.script_gesture_captured = false;
+            let mut script_event = rhai::Map::new();
+            script_event.insert("kind".into(), "Gesture".into());
+            script_event.insert("gesture".into(), "swipe".into());
+            script_event.insert("phase".into(), "end".into());
+            script_event.insert("cancelled".into(), event.cancelled().into());
+            let script_state = self.niri.script_state();
+            self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            );
+            return;
+        }
+
         if let Some(gesture) = self.niri.gesture_edge_swipe.take() {
             let committed = gesture.progress >= gesture.gesture.reveal_ratio();
 
@@ -4395,6 +4488,23 @@ impl State {
     }
 
     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
+        let mut script_event = rhai::Map::new();
+        script_event.insert("kind".into(), "Gesture".into());
+        script_event.insert("gesture".into(), "pinch".into());
+        script_event.insert("phase".into(), "begin".into());
+        script_event.insert("fingers".into(), (event.fingers() as rhai::INT).into());
+        let script_state = self.niri.script_state();
+        if !self.niri.safe_mode_active
+            && self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            )
+        {
+            self.niri.script_gesture_captured = true;
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 
@@ -4413,6 +4523,24 @@ impl State {
     }
 
     fn on_gesture_pinch_update<I: InputBackend>(&mut self, event: I::GesturePinchUpdateEvent) {
+        if self.niri.script_gesture_captured {
+            let mut script_event = rhai::Map::new();
+            script_event.insert("kind".into(), "Gesture".into());
+            script_event.insert("gesture".into(), "pinch".into());
+            script_event.insert("phase".into(), "update".into());
+            script_event.insert("delta_x".into(), event.delta().x.into());
+            script_event.insert("delta_y".into(), event.delta().y.into());
+            script_event.insert("scale".into(), event.scale().into());
+            script_event.insert("rotation".into(), event.rotation().into());
+            let script_state = self.niri.script_state();
+            self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            );
+            return;
+        }
+
         let pointer = self.niri.seat.get_pointer().unwrap();
 
         if self.update_pointer_contents() {
@@ -4431,6 +4559,22 @@ impl State {
     }
 
     fn on_gesture_pinch_end<I: InputBackend>(&mut self, event: I::GesturePinchEndEvent) {
+        if self.niri.script_gesture_captured {
+            self.niri.script_gesture_captured = false;
+            let mut script_event = rhai::Map::new();
+            script_event.insert("kind".into(), "Gesture".into());
+            script_event.insert("gesture".into(), "pinch".into());
+            script_event.insert("phase".into(), "end".into());
+            script_event.insert("cancelled".into(), event.cancelled().into());
+            let script_state = self.niri.script_state();
+            self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            );
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 
@@ -4449,6 +4593,23 @@ impl State {
     }
 
     fn on_gesture_hold_begin<I: InputBackend>(&mut self, event: I::GestureHoldBeginEvent) {
+        let mut script_event = rhai::Map::new();
+        script_event.insert("kind".into(), "Gesture".into());
+        script_event.insert("gesture".into(), "hold".into());
+        script_event.insert("phase".into(), "begin".into());
+        script_event.insert("fingers".into(), (event.fingers() as rhai::INT).into());
+        let script_state = self.niri.script_state();
+        if !self.niri.safe_mode_active
+            && self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            )
+        {
+            self.niri.script_gesture_captured = true;
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 
@@ -4467,6 +4628,22 @@ impl State {
     }
 
     fn on_gesture_hold_end<I: InputBackend>(&mut self, event: I::GestureHoldEndEvent) {
+        if self.niri.script_gesture_captured {
+            self.niri.script_gesture_captured = false;
+            let mut script_event = rhai::Map::new();
+            script_event.insert("kind".into(), "Gesture".into());
+            script_event.insert("gesture".into(), "hold".into());
+            script_event.insert("phase".into(), "end".into());
+            script_event.insert("cancelled".into(), event.cancelled().into());
+            let script_state = self.niri.script_state();
+            self.niri.script_engine.dispatch_input_policy(
+                "on_gesture",
+                script_event,
+                &script_state,
+            );
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 

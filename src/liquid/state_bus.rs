@@ -23,6 +23,18 @@ pub enum LiquidEvent {
         app_id: Option<String>,
         title: Option<String>,
     },
+    /// A toplevel window was mapped into the layout.
+    WindowOpened {
+        id: u64,
+        app_id: Option<String>,
+        title: Option<String>,
+    },
+    /// A toplevel window left the layout.
+    WindowClosed {
+        id: u64,
+        app_id: Option<String>,
+        title: Option<String>,
+    },
     /// Active workspace changed.
     WorkspaceChanged { name: Option<String> },
     /// A special workspace (scratch column) was toggled.
@@ -33,6 +45,8 @@ pub enum LiquidEvent {
     ConfigReloaded,
     /// Keybind action executed with feedback.
     ActionDispatched { action_id: String, source: String },
+    /// A script-owned timer became due.
+    Timer { script: String, name: String },
 }
 
 impl LiquidEvent {
@@ -52,8 +66,11 @@ impl LiquidEvent {
                 let token = short_token(action_id);
                 Some(format!("ACTION · {token}"))
             }
+            LiquidEvent::Timer { .. } => None,
             // Events that don't need HUD display.
             LiquidEvent::FocusChanged { .. } => None,
+            LiquidEvent::WindowOpened { .. } => None,
+            LiquidEvent::WindowClosed { .. } => None,
             LiquidEvent::WorkspaceChanged { .. } => None,
             LiquidEvent::ConfigReloaded => Some("CONFIG · reloaded".into()),
         }
