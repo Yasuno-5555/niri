@@ -15,7 +15,7 @@
 
 This repository is a fork of the original [niri](https://github.com/niri-wm/niri) project, extending it with several custom features and experimental compositor effects:
 
-*   **niri-liquid Extensibility Platform (v1.1-1.3, Phase 0-4)**: Adds an extensibility API allowing custom compositor control, rendering modifications, and status event streaming (via the `liquid` event bus).
+*   **niri-liquid Extensibility Platform (v1.1-1.3, Phase 0-4)**: Adds an extensibility API allowing custom compositor control, rendering modifications, status event streaming (via the `liquid` event bus), and [Rhai scripting](docs/rhai-scripting.md).
 *   **Scratch Column / Special Workspace**: Added support for toggleable scratch columns/windows and workspace retention to prevent scratch sources from being prematurely cleaned up.
 *   **Enhanced Liquid Shaders**: Features custom shader parameters like Fresnel effects, active animation presets parsed directly from configuration, bloom modifiers, edge highlights, and time-based rendering sweeps.
 *   **Startup Safe Mode & Crash Detection**:

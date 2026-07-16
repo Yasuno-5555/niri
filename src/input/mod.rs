@@ -2482,6 +2482,11 @@ impl State {
                 }
                 self.niri.trigger_status_update();
                 self.niri.queue_redraw_all();
+                self.niri.state_bus.publish(
+                    crate::liquid::state_bus::LiquidEvent::AnimationProfileChanged {
+                        to: profile.clone(),
+                    },
+                );
                 // Show HUD feedback without re-dispatching the action.
                 self.niri.mode_hud.trigger(format!("PROFILE · {profile}"));
             }
@@ -2519,6 +2524,11 @@ impl State {
                     if found {
                         self.niri.trigger_status_update();
                         self.niri.queue_redraw_all();
+                        self.niri.state_bus.publish(
+                            crate::liquid::state_bus::LiquidEvent::MaterialChanged {
+                                to: material_name.clone(),
+                            },
+                        );
                         // Show HUD feedback without re-dispatching the action.
                         self.niri
                             .mode_hud

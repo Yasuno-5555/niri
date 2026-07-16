@@ -827,6 +827,7 @@ impl State {
         // it's good to advance every now and then so the workspace clean-up and animations don't
         // build up (the 1 second frame callback timer will call this line).
         self.niri.advance_animations();
+        self.run_script_commands();
 
         self.niri.redraw_queued_outputs(&mut self.backend);
 
@@ -842,6 +843,64 @@ impl State {
         self.niri.clock.clear();
         self.niri.pointer_inactivity_timer_got_reset = false;
         self.niri.notified_activity_this_iteration = false;
+    }
+
+    fn run_script_commands(&mut self) {
+        use crate::liquid::script_engine::ScriptCommand;
+
+        let commands = self.niri.script_engine.take_commands();
+        if self.niri.safe_mode_active {
+            return;
+        }
+
+        for command in commands {
+            if self.niri.safe_mode_active {
+                break;
+            }
+            match command {
+                ScriptCommand::Hud { script: _, message } => {
+                    if !message.trim().is_empty() {
+                        self.niri.mode_hud.trigger(message);
+                        self.niri.queue_redraw_all();
+                    }
+                }
+                ScriptCommand::Dispatch {
+                    script,
+                    action: source,
+                    allow_spawn,
+                } => {
+                    let action = match niri_config::parse_action(&source) {
+                        Ok(action) => action,
+                        Err(error) => {
+                            let error = format!("{script}: invalid action '{source}': {error}");
+                            warn!("{error}");
+                            self.niri.script_engine.record_error(error);
+                            continue;
+                        }
+                    };
+
+                    if !allow_spawn
+                        && matches!(
+                            &action,
+                            niri_config::Action::Spawn(_) | niri_config::Action::SpawnSh(_)
+                        )
+                    {
+                        let error = format!("{script}: spawn permission denied for '{source}'");
+                        warn!("{error}");
+                        self.niri.script_engine.record_error(error);
+                        continue;
+                    }
+
+                    self.do_action(action, false);
+                    self.niri.state_bus.publish(
+                        crate::liquid::state_bus::LiquidEvent::ActionDispatched {
+                            action_id: source,
+                            source: format!("script:{script}"),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     // We monitor both libinput and logind: libinput is always there (including without DBus), but
@@ -2651,11 +2710,19 @@ impl Niri {
         let capabilities = Self::compute_capabilities(&config_);
         let rule_engine = crate::liquid::rule_engine::RuleEngine::new(&config_);
         let script_enabled = config_.script.enable && !config_.niri_liquid.disable_scripts;
-        let script_dir = config_.script.directory.clone();
-        let mut script_engine = crate::liquid::script_engine::ScriptEngine::new(
-            script_enabled,
-            script_dir.map(PathBuf::from),
-        );
+        let script_dir = config_
+            .script
+            .directory
+            .clone()
+            .map(PathBuf::from)
+            .map(|path| {
+                crate::utils::expand_home(&path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(path)
+            });
+        let mut script_engine =
+            crate::liquid::script_engine::ScriptEngine::new(script_enabled, script_dir);
         if script_enabled {
             script_engine.load_scripts();
         }
@@ -4896,6 +4963,56 @@ impl Niri {
         }
     }
 
+    fn script_state(&self) -> rhai::Map {
+        let mut state = rhai::Map::new();
+        state.insert("safe_mode".into(), self.safe_mode_active.into());
+        state.insert(
+            "overview_open".into(),
+            self.layout.is_overview_open().into(),
+        );
+
+        let output = self
+            .layout
+            .active_output()
+            .map(|output| output.name())
+            .unwrap_or_default();
+        state.insert("output".into(), output.into());
+
+        let workspace = self
+            .layout
+            .active_workspace()
+            .and_then(|workspace| workspace.name().cloned())
+            .unwrap_or_default();
+        state.insert("workspace".into(), workspace.into());
+
+        let mut focused = rhai::Map::new();
+        if let Some(window) = self.layout.focus() {
+            focused.insert("id".into(), (window.id().get() as rhai::INT).into());
+            focused.insert("floating".into(), window.is_floating().into());
+        }
+        state.insert("focused_window".into(), focused.into());
+
+        let config = self.config.borrow();
+        state.insert(
+            "animation_profile".into(),
+            config.resolved_animation_profile_label().into(),
+        );
+        state.insert("material".into(), config.mode_hud.material.clone().into());
+        state.insert(
+            "performance_profile".into(),
+            Self::performance_profile_label(&config).into(),
+        );
+        drop(config);
+
+        let capabilities: rhai::Array = self
+            .capabilities()
+            .into_iter()
+            .map(|capability| capability.name().into())
+            .collect();
+        state.insert("capabilities".into(), capabilities.into());
+        state
+    }
+
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Niri::advance_animations");
 
@@ -4930,13 +5047,16 @@ impl Niri {
         }
 
         // Drain StateBus events and feed Mode HUD + ScriptEngine.
+        let script_state = self.script_state();
         let events = self.state_bus.drain();
         for event in &events {
             if let Some(line) = event.hud_line() {
                 self.mode_hud.trigger(line);
             }
-            // Forward to Rhai scripts.
-            self.script_engine.dispatch_event(event);
+            // Forward to Rhai scripts unless safe mode is active.
+            if !self.safe_mode_active {
+                self.script_engine.dispatch_event(event, &script_state);
+            }
         }
         drop(events);
 

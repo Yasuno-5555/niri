@@ -600,6 +600,10 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                     }
                     niri_ipc::ScriptsAction::Reload => {
                         state.niri.script_engine.reload();
+                        state
+                            .niri
+                            .state_bus
+                            .publish(crate::liquid::state_bus::LiquidEvent::ConfigReloaded);
                         lines.push("scripts reloaded".into());
                         let errors = state.niri.script_engine.errors();
                         if !errors.is_empty() {

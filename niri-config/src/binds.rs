@@ -16,6 +16,26 @@ use smithay::input::keyboard::Keysym;
 use crate::recent_windows::{MruDirection, MruFilter, MruScope};
 use crate::utils::{expect_only_children, MergeWith};
 
+#[derive(knuffel::Decode)]
+struct ActionDocument {
+    #[knuffel(children)]
+    actions: Vec<Action>,
+}
+
+/// Parse one action using the same KDL syntax accepted by key bindings.
+pub fn parse_action(source: &str) -> Result<Action, String> {
+    let document =
+        knuffel::parse::<ActionDocument>("action.kdl", source).map_err(|err| err.to_string())?;
+    let mut actions = document.actions.into_iter();
+    let action = actions
+        .next()
+        .ok_or_else(|| String::from("expected one action"))?;
+    if actions.next().is_some() {
+        return Err(String::from("expected exactly one action"));
+    }
+    Ok(action)
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Binds(pub Vec<Bind>);
 
@@ -1144,5 +1164,17 @@ mod tests {
                 modifiers: Modifiers::ISO_LEVEL5_SHIFT
             },
         );
+    }
+
+    #[test]
+    fn parse_standalone_action() {
+        assert_eq!(parse_action("toggle-overview"), Ok(Action::ToggleOverview));
+        assert_eq!(
+            parse_action("focus-workspace \"dev\""),
+            Ok(Action::FocusWorkspace(WorkspaceReference::Name(
+                String::from("dev")
+            )))
+        );
+        assert!(parse_action("toggle-overview\nclose-window").is_err());
     }
 }
