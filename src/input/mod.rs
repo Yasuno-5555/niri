@@ -788,6 +788,30 @@ impl State {
             return;
         }
 
+        if !self.niri.bypass_script_action_policy
+            && !self.niri.safe_mode_active
+            && self.niri.script_engine.is_enabled()
+        {
+            let debug = format!("{action:?}");
+            let kind = debug
+                .split(['(', '{'])
+                .next()
+                .unwrap_or(debug.as_str())
+                .trim()
+                .to_owned();
+            let mut event = rhai::Map::new();
+            event.insert("kind".into(), kind.into());
+            event.insert("debug".into(), debug.into());
+            let state = self.niri.script_state();
+            if self
+                .niri
+                .script_engine
+                .dispatch_input_policy("before_action", event, &state)
+            {
+                return;
+            }
+        }
+
         if let Some(touch) = self.niri.seat.get_touch() {
             touch.cancel(self);
         }

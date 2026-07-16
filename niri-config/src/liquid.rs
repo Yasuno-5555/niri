@@ -662,12 +662,16 @@ impl MergeWith<PerformanceBudgetPart> for PerformanceBudget {
 /// script {
 ///     enable true
 ///     directory "~/.config/niri-liquid/scripts"
+///     reload-on-change
+///     allow-spawn
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptConfig {
     pub enable: bool,
     pub directory: Option<String>,
+    pub reload_on_change: bool,
+    pub allow_spawn: bool,
 }
 
 impl Default for ScriptConfig {
@@ -675,6 +679,8 @@ impl Default for ScriptConfig {
         Self {
             enable: false,
             directory: None,
+            reload_on_change: false,
+            allow_spawn: false,
         }
     }
 }
@@ -685,11 +691,17 @@ pub struct ScriptConfigPart {
     pub enable: Option<crate::utils::Flag>,
     #[knuffel(child, unwrap(argument))]
     pub directory: Option<String>,
+    #[knuffel(child)]
+    pub reload_on_change: Option<crate::utils::Flag>,
+    #[knuffel(child)]
+    pub allow_spawn: Option<crate::utils::Flag>,
 }
 
 impl MergeWith<ScriptConfigPart> for ScriptConfig {
     fn merge_with(&mut self, part: &ScriptConfigPart) {
         merge!((self, part), enable);
+        merge!((self, part), reload_on_change);
+        merge!((self, part), allow_spawn);
         merge_clone_opt!((self, part), directory);
     }
 }

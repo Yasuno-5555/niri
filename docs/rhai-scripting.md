@@ -9,11 +9,17 @@ Enable scripts and point niri at a directory containing `.rhai` files:
 script {
     enable
     directory "~/.config/niri-liquid/scripts"
+    reload-on-change
+    allow-spawn
 }
 ```
 
 `~` at the start of the directory is expanded to the current user's home directory. Scripts are
-compiled at startup and can be reloaded with `niri msg scripts reload`.
+compiled at startup and can be reloaded with `niri msg scripts reload`. A script can use
+`import "helpers" as helpers;` to load `helpers.rhai` from the configured script directory.
+With `reload-on-change`, niri polls all `.rhai` files in that directory (including imported
+modules) and atomically reloads the script set when one changes.
+`allow-spawn` opts this script directory into process-launching actions; it is disabled by default.
 
 ## Script API
 
@@ -81,6 +87,30 @@ Supported policy keys are `focus`, `floating`, `fullscreen`, `urgent`, `workspac
 `width`, and `height`. Returning `false` rejects the newly opened window by closing it. Policy
 actions run immediately after the callback through the same queued action path.
 
+For decisions that must happen before the window enters the layout, use `before_window_map`. It
+receives a metadata map, optionally followed by `ctx` or by `state, ctx`, and returns `()`, a
+boolean, or a policy map:
+
+```rhai
+fn before_window_map(window, state, ctx) {
+    if window.app_id == "org.gnome.Calculator" {
+        return #{
+            floating: true,
+            focus: false,
+            workspace: "tools",
+            width: "500",
+            height: 600,
+            full_width: false,
+        };
+    }
+}
+```
+
+The metadata fields are `app_id`, `title`, `pid`, `floating`, and `output`. Policy keys are
+`accept`, `floating`, `focus`, `workspace`, `output`, `width`, `height`, and `full_width`. An
+explicit workspace/output beats parent-window placement. Returning `false` requests that the
+client close before it is added to the layout.
+
 See [`resources/example-script.rhai`](../resources/example-script.rhai) for a complete starting
 point.
 
@@ -109,6 +139,7 @@ The context exposes immutable snapshots with methods that queue actions against 
 - `ctx.focus_workspace(name)`, `ctx.focus_output(name)`
 - `ctx.toggle_overview()`, `ctx.toggle_special_workspace(name)`
 - `ctx.set_animation_profile(name)`, `ctx.set_material(name)`
+- `ctx.launch([program, arg, ...])`, `ctx.launch_sh(command)` when `allow-spawn` is configured
 
 A `Window` exposes `id`, `title`, `app_id`, `pid`, `workspace_id`, `output`, `focused`, `floating`,
 `urgent`, `fullscreen`, `width`, and `height`. Its operations are:
@@ -168,6 +199,12 @@ fn on_gesture(event, state, ctx) {
 Input callbacks use the same operation budget and rollback behavior as lifecycle callbacks. They
 run synchronously, so expensive loops should not be used there.
 
+`before_action(event, state, ctx)` intercepts every compositor `Action` after the lock-screen
+guard and before it runs. `event.kind` is the Rust action variant name and `event.debug` contains
+its complete debug representation. It has the same return contract as `on_key`: return `true` to
+cancel, an action string to replace, or `false`/`()` to continue. Actions queued by scripts bypass
+this hook once, which prevents replacement loops.
+
 ## Timers
 
 Use `ctx.set_timeout(name, milliseconds)` for a one-shot timer or
@@ -215,6 +252,17 @@ fn on_focus_changed(event, state, ctx) {
 
 Values are converted to shader uniforms by the existing Rust render path; Rhai is only invoked
 when the policy changes a parameter.
+
+Numeric effects can also be animated without executing Rhai per frame:
+
+```rhai
+window.animate_effect("bloom", 0.0, 0.8, 250);
+window.animate_effect("refraction", 0.2, 0.9, 400, "ease-out");
+```
+
+The final argument may be `linear`, `ease-in`, `ease-out`, or `ease-in-out`. Starting another
+animation for the same window and parameter replaces the previous one; interpolation runs in the
+native animation tick.
 
 The legacy state map now also contains `windows`, `workspaces`, and `outputs` arrays with the same
 snapshot fields. Typed actions are constructed as Rust `Action` values rather than reparsed command

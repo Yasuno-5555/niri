@@ -400,6 +400,7 @@ pub struct Niri {
     pub gesture_swipe_cumulative: Option<(f64, f64)>,
     pub gesture_edge_swipe: Option<GestureEdgeSwipe>,
     pub script_gesture_captured: bool,
+    pub bypass_script_action_policy: bool,
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -445,6 +446,8 @@ pub struct Niri {
     /// Rhai script engine.
     pub script_engine: crate::liquid::script_engine::ScriptEngine,
 
+    script_effect_animations: Vec<ScriptEffectAnimation>,
+
     /// Last workspace observed by the scripting layer, for lifecycle events.
     script_last_workspace: Option<(WorkspaceId, Option<String>)>,
 
@@ -479,6 +482,17 @@ pub struct Niri {
 
     #[cfg(feature = "xdp-gnome-screencast")]
     pub casting: Screencasting,
+}
+
+struct ScriptEffectAnimation {
+    script: String,
+    window_id: u64,
+    parameter: String,
+    from: f64,
+    to: f64,
+    started: Instant,
+    duration: Duration,
+    easing: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -897,7 +911,9 @@ impl State {
                         continue;
                     }
 
+                    self.niri.bypass_script_action_policy = true;
                     self.do_action(action, false);
+                    self.niri.bypass_script_action_policy = false;
                     self.niri.state_bus.publish(
                         crate::liquid::state_bus::LiquidEvent::ActionDispatched {
                             action_id: source,
@@ -907,7 +923,9 @@ impl State {
                 }
                 ScriptCommand::Action { script, action } => {
                     let action_id = format!("{action:?}");
+                    self.niri.bypass_script_action_policy = true;
                     self.do_action(action, false);
+                    self.niri.bypass_script_action_policy = false;
                     self.niri.state_bus.publish(
                         crate::liquid::state_bus::LiquidEvent::ActionDispatched {
                             action_id,
@@ -1033,6 +1051,32 @@ impl State {
                     } else {
                         self.niri.queue_redraw_all();
                     }
+                }
+                ScriptCommand::AnimateWindowEffect {
+                    script,
+                    window_id,
+                    parameter,
+                    from,
+                    to,
+                    duration,
+                    easing,
+                } => {
+                    self.niri.script_effect_animations.retain(|animation| {
+                        animation.window_id != window_id || animation.parameter != parameter
+                    });
+                    self.niri
+                        .script_effect_animations
+                        .push(ScriptEffectAnimation {
+                            script,
+                            window_id,
+                            parameter,
+                            from,
+                            to,
+                            started: Instant::now(),
+                            duration,
+                            easing,
+                        });
+                    self.niri.queue_redraw_all();
                 }
             }
         }
@@ -1784,6 +1828,9 @@ impl State {
         let mut recent_windows_changed = false;
         let mut xwls_changed = false;
         let mut perf_profile_changed = false;
+        let script_config_changed = config.script != self.niri.config.borrow().script
+            || config.niri_liquid.disable_scripts
+                != self.niri.config.borrow().niri_liquid.disable_scripts;
         let old_animation_profile_name = self
             .niri
             .config
@@ -1937,6 +1984,33 @@ impl State {
 
         // Release the borrow.
         drop(old_config);
+
+        if script_config_changed {
+            let config = self.niri.config.borrow();
+            let enabled = config.script.enable && !config.niri_liquid.disable_scripts;
+            let directory = config
+                .script
+                .directory
+                .clone()
+                .map(PathBuf::from)
+                .map(|path| {
+                    crate::utils::expand_home(&path)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(path)
+                });
+            let reload_on_change = config.script.reload_on_change;
+            let allow_spawn = config.script.allow_spawn;
+            drop(config);
+            let mut engine = crate::liquid::script_engine::ScriptEngine::new(enabled, directory);
+            engine.set_reload_on_change(reload_on_change);
+            engine.set_allow_spawn(allow_spawn);
+            if enabled {
+                engine.load_scripts();
+            }
+            self.niri.script_engine = engine;
+            self.niri.script_effect_animations.clear();
+        }
 
         // Now with a &mut self we can reload the xkb config.
         if let Some(mut xkb) = reload_xkb {
@@ -2873,6 +2947,8 @@ impl Niri {
             });
         let mut script_engine =
             crate::liquid::script_engine::ScriptEngine::new(script_enabled, script_dir);
+        script_engine.set_reload_on_change(config_.script.reload_on_change);
+        script_engine.set_allow_spawn(config_.script.allow_spawn);
         if script_enabled {
             script_engine.load_scripts();
         }
@@ -2988,6 +3064,7 @@ impl Niri {
             gesture_swipe_cumulative: None,
             gesture_edge_swipe: None,
             script_gesture_captured: false,
+            bypass_script_action_policy: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),
@@ -3018,6 +3095,7 @@ impl Niri {
             overlay_manager: crate::liquid::overlay::OverlayManager::new(),
             rule_engine,
             script_engine,
+            script_effect_animations: Vec::new(),
             script_last_workspace: None,
             performance_budget,
             last_frame_time: None,
@@ -5308,6 +5386,11 @@ impl Niri {
         }
         self.last_frame_time = Some(std::time::Instant::now());
 
+        if self.script_engine.poll_reload_on_change() {
+            self.state_bus
+                .publish(crate::liquid::state_bus::LiquidEvent::ConfigReloaded);
+        }
+
         self.layout.advance_animations();
         self.config_error_notification.advance_animations();
         self.exit_confirm_dialog.advance_animations();
@@ -5322,6 +5405,48 @@ impl Niri {
         self.layout.with_windows_mut(|mapped, _output| {
             mapped.advance_gesture_progress();
         });
+
+        if !self.script_effect_animations.is_empty() {
+            let now = Instant::now();
+            let mut pending = Vec::with_capacity(self.script_effect_animations.len());
+            for animation in mem::take(&mut self.script_effect_animations) {
+                let linear = (now.duration_since(animation.started).as_secs_f64()
+                    / animation.duration.as_secs_f64())
+                .clamp(0.0, 1.0);
+                let progress = match animation.easing.as_str() {
+                    "linear" => linear,
+                    "ease-in" => linear * linear,
+                    "ease-out" => 1.0 - (1.0 - linear) * (1.0 - linear),
+                    "ease-in-out" => {
+                        if linear < 0.5 {
+                            2.0 * linear * linear
+                        } else {
+                            1.0 - (-2.0 * linear + 2.0).powi(2) / 2.0
+                        }
+                    }
+                    _ => linear,
+                };
+                let value = animation.from + (animation.to - animation.from) * progress;
+                let mut found = false;
+                let mut applied = false;
+                self.layout.with_windows_mut(|window, _| {
+                    if window.id().get() == animation.window_id {
+                        found = true;
+                        applied = window.set_script_effect_number(&animation.parameter, value);
+                    }
+                });
+                if found && applied && linear < 1.0 {
+                    pending.push(animation);
+                } else if !found || !applied {
+                    self.script_engine.record_error(format!(
+                        "{}: cannot animate effect '{}' on window {}",
+                        animation.script, animation.parameter, animation.window_id
+                    ));
+                }
+            }
+            self.script_effect_animations = pending;
+            self.queue_redraw_all();
+        }
 
         // Auto-close scratch columns when focus is lost.
         self.check_scratch_column_focus_loss();

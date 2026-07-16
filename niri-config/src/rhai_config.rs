@@ -7,7 +7,10 @@ use std::fs;
 use std::path::Path;
 
 use miette::{miette, Context as _};
-use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position};
+use rhai::{
+    module_resolvers::FileModuleResolver, Array, Dynamic, Engine, EvalAltResult, ImmutableString,
+    Position,
+};
 
 use crate::{Config, ConfigParseResult};
 
@@ -62,11 +65,14 @@ pub fn load(path: &Path) -> ConfigParseResult<Config, miette::Report> {
     })
 }
 
-pub fn evaluate(_path: &Path, source: &str) -> Result<ConfigDraft, Box<EvalAltResult>> {
+pub fn evaluate(path: &Path, source: &str) -> Result<ConfigDraft, Box<EvalAltResult>> {
     let mut engine = Engine::new();
     engine.set_max_operations(1_000_000);
     engine.set_max_call_levels(64);
     engine.set_max_expr_depths(128, 64);
+    if let Some(parent) = path.parent() {
+        engine.set_module_resolver(FileModuleResolver::new_with_path(parent));
+    }
 
     engine.register_type_with_name::<ConfigNode>("ConfigNode");
     engine.register_type_with_name::<ConfigDraft>("ConfigDraft");
@@ -327,6 +333,26 @@ mod tests {
     }
 
     #[test]
+    fn supports_sibling_rhai_modules() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.rhai");
+        fs::write(
+            directory.path().join("common.rhai"),
+            r#"export const TERMINAL = "foot";"#,
+        )
+        .unwrap();
+        let draft = evaluate(
+            &path,
+            r#"
+                import "common" as common;
+                config([node("spawn-at-startup", common::TERMINAL)])
+            "#,
+        )
+        .unwrap();
+        assert!(draft.render().contains("spawn-at-startup \"foot\""));
+    }
+
+    #[test]
     fn rejects_non_node_config_items() {
         let error = evaluate(Path::new("config.rhai"), "config([42])").unwrap_err();
         assert!(error.to_string().contains("not a ConfigNode"));
@@ -366,5 +392,7 @@ mod tests {
         assert_eq!(config.workspaces.len(), 3);
         assert_eq!(config.binds.0.len(), 6);
         assert!(config.script.enable);
+        assert!(config.script.reload_on_change);
+        assert!(config.script.allow_spawn);
     }
 }

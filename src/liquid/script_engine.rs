@@ -6,15 +6,17 @@
 //! Scripts run in a sandboxed Rhai environment with configurable permissions.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use niri_config::{Action, WorkspaceReference};
+use niri_config::{Action, PresetSize, WorkspaceReference};
 use niri_ipc::SizeChange;
 use rhai::{
-    Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Position, Scope, AST, INT,
+    module_resolvers::FileModuleResolver, Array, Dynamic, Engine, EvalAltResult, ImmutableString,
+    Map, Position, Scope, AST, INT,
 };
 
 use crate::liquid::state_bus::LiquidEvent;
@@ -102,6 +104,15 @@ pub enum ScriptCommand {
         parameter: String,
         value: ScriptEffectValue,
     },
+    AnimateWindowEffect {
+        script: String,
+        window_id: u64,
+        parameter: String,
+        from: f64,
+        to: f64,
+        duration: Duration,
+        easing: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +171,33 @@ pub struct ScriptOutput {
     data: Map,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowMapPolicy {
+    pub accept: bool,
+    pub floating: Option<bool>,
+    pub focus: Option<bool>,
+    pub workspace: Option<String>,
+    pub output: Option<String>,
+    pub width: Option<PresetSize>,
+    pub height: Option<PresetSize>,
+    pub full_width: Option<bool>,
+}
+
+impl Default for WindowMapPolicy {
+    fn default() -> Self {
+        Self {
+            accept: true,
+            floating: None,
+            focus: None,
+            workspace: None,
+            output: None,
+            width: None,
+            height: None,
+            full_width: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ApiContext {
     script: String,
@@ -186,6 +224,30 @@ const MAX_RUNTIME_ERRORS: usize = 64;
 const MAX_HUD_MESSAGE_LEN: usize = 512;
 const MAX_STORAGE_KEYS: usize = 256;
 
+fn script_file_mtimes(directory: Option<&Path>) -> HashMap<PathBuf, Option<SystemTime>> {
+    let Some(directory) = directory else {
+        return HashMap::new();
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return HashMap::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "rhai")
+        })
+        .map(|path| {
+            let modified = path
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            (path, modified)
+        })
+        .collect()
+}
+
 /// The Rhai script engine.
 pub struct ScriptEngine {
     rhai_engine: Engine,
@@ -195,6 +257,10 @@ pub struct ScriptEngine {
     api_context: Arc<Mutex<ApiContext>>,
     runtime_errors: Mutex<Vec<String>>,
     timers: Mutex<Vec<ScriptTimer>>,
+    reload_on_change: bool,
+    allow_spawn: bool,
+    watched_files: HashMap<PathBuf, Option<SystemTime>>,
+    next_watch_check: Instant,
     /// Errors from the last load/reload.
     pub last_errors: Vec<String>,
 }
@@ -205,6 +271,12 @@ impl ScriptEngine {
         let mut rhai_engine = Engine::new();
         // Limit operation count to prevent infinite loops.
         rhai_engine.set_max_operations(10_000);
+        if let Some(dir) = &script_dir {
+            let mut resolver = FileModuleResolver::new_with_path(dir);
+            // Hot reload must observe changes to imported modules too.
+            resolver.enable_cache(false);
+            rhai_engine.set_module_resolver(resolver);
+        }
 
         let api_context = Arc::new(Mutex::new(ApiContext::default()));
 
@@ -268,6 +340,10 @@ impl ScriptEngine {
             api_context,
             runtime_errors: Mutex::new(Vec::new()),
             timers: Mutex::new(Vec::new()),
+            reload_on_change: false,
+            allow_spawn: false,
+            watched_files: HashMap::new(),
+            next_watch_check: Instant::now(),
             last_errors: Vec::new(),
         }
     }
@@ -308,7 +384,10 @@ impl ScriptEngine {
                             name,
                             ast,
                             events: vec!["*".into()], // Listen to all events by default.
-                            permissions: ScriptPermissions::default(),
+                            permissions: ScriptPermissions {
+                                spawn: self.allow_spawn,
+                                ..ScriptPermissions::default()
+                            },
                         });
                     }
                     Err(err) => {
@@ -327,11 +406,42 @@ impl ScriptEngine {
             self.scripts.len(),
             self.last_errors.len()
         );
+        self.watched_files = script_file_mtimes(self.script_dir.as_deref());
     }
 
     /// Reload all scripts from disk.
     pub fn reload(&mut self) {
         self.load_scripts();
+    }
+
+    pub fn set_reload_on_change(&mut self, enabled: bool) {
+        self.reload_on_change = enabled;
+        self.watched_files = script_file_mtimes(self.script_dir.as_deref());
+        self.next_watch_check = Instant::now() + Duration::from_millis(500);
+    }
+
+    pub fn set_allow_spawn(&mut self, enabled: bool) {
+        self.allow_spawn = enabled;
+    }
+
+    /// Poll script and sibling-module mtimes, reloading at most twice per second.
+    pub fn poll_reload_on_change(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.enabled || !self.reload_on_change || now < self.next_watch_check {
+            return false;
+        }
+        self.next_watch_check = now + Duration::from_millis(500);
+        let files = script_file_mtimes(self.script_dir.as_deref());
+        if files == self.watched_files {
+            return false;
+        }
+        let previous_scripts = mem::take(&mut self.scripts);
+        self.load_scripts();
+        if !self.last_errors.is_empty() {
+            self.scripts = previous_scripts;
+            return false;
+        }
+        true
     }
 
     /// Dispatch a StateBus event to all matching scripts' `on_event(e)` callbacks.
@@ -580,6 +690,76 @@ impl ScriptEngine {
             context.state.clear();
         }
         consumed
+    }
+
+    pub fn before_window_map(&self, window: Map, state: &Map) -> WindowMapPolicy {
+        if !self.enabled {
+            return WindowMapPolicy::default();
+        }
+
+        let mut policy = WindowMapPolicy::default();
+        for script in &self.scripts {
+            let Some(arity) = script
+                .ast
+                .iter_functions()
+                .find(|function| {
+                    function.name == "before_window_map" && (1..=3).contains(&function.params.len())
+                })
+                .map(|function| function.params.len())
+            else {
+                continue;
+            };
+
+            let command_checkpoint = {
+                let mut context = self.api_context.lock().unwrap();
+                context.script.clone_from(&script.name);
+                context.permissions.clone_from(&script.permissions);
+                context.state.clone_from(state);
+                context.commands.len()
+            };
+
+            let mut scope = Scope::new();
+            let result = match arity {
+                1 => self.rhai_engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &script.ast,
+                    "before_window_map",
+                    (window.clone(),),
+                ),
+                2 => self.rhai_engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &script.ast,
+                    "before_window_map",
+                    (window.clone(), ScriptContext),
+                ),
+                3 => self.rhai_engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &script.ast,
+                    "before_window_map",
+                    (window.clone(), state.clone(), ScriptContext),
+                ),
+                _ => unreachable!(),
+            };
+
+            match result.and_then(|result| merge_window_map_policy(&mut policy, result)) {
+                Ok(()) => {}
+                Err(error) => {
+                    warn!("script {}: window-map policy error: {}", script.name, error);
+                    self.record_error(format!("{}: window-map policy error: {error}", script.name));
+                    self.api_context
+                        .lock()
+                        .unwrap()
+                        .commands
+                        .truncate(command_checkpoint);
+                }
+            }
+
+            let mut context = self.api_context.lock().unwrap();
+            context.script.clear();
+            context.permissions = ScriptPermissions::denied();
+            context.state.clear();
+        }
+        policy
     }
 
     /// Record an error found while executing a queued compositor command.
@@ -846,6 +1026,80 @@ fn apply_event_policy(
     }
 
     Ok(())
+}
+
+fn merge_window_map_policy(
+    policy: &mut WindowMapPolicy,
+    result: Dynamic,
+) -> Result<(), Box<EvalAltResult>> {
+    if result.is_unit() {
+        return Ok(());
+    }
+    if result.is::<bool>() {
+        policy.accept = result.cast::<bool>();
+        return Ok(());
+    }
+    let Some(map) = result.try_cast::<Map>() else {
+        return Err(eval_runtime_error(
+            "before_window_map must return (), bool, or a policy map".into(),
+        ));
+    };
+
+    for (key, target) in [
+        ("floating", &mut policy.floating),
+        ("focus", &mut policy.focus),
+        ("full_width", &mut policy.full_width),
+    ] {
+        if let Some(value) = policy_bool(&map, key).map_err(eval_runtime_error)? {
+            *target = Some(value);
+        }
+    }
+    if let Some(value) = policy_bool(&map, "accept").map_err(eval_runtime_error)? {
+        policy.accept = value;
+    }
+    if let Some(value) = policy_string(&map, "workspace").map_err(eval_runtime_error)? {
+        policy.workspace = Some(value);
+    }
+    if let Some(value) = policy_string(&map, "output").map_err(eval_runtime_error)? {
+        policy.output = Some(value);
+    }
+    if let Some(value) = map.get("width") {
+        policy.width = Some(parse_preset_size(value)?);
+    }
+    if let Some(value) = map.get("height") {
+        policy.height = Some(parse_preset_size(value)?);
+    }
+    Ok(())
+}
+
+fn parse_preset_size(value: &Dynamic) -> Result<PresetSize, Box<EvalAltResult>> {
+    if let Some(value) = value.clone().try_cast::<INT>() {
+        let value = i32::try_from(value)
+            .map_err(|_| eval_runtime_error("fixed size is outside the i32 range".into()))?;
+        return Ok(PresetSize::Fixed(value));
+    }
+    if let Some(value) = value.clone().try_cast::<rhai::FLOAT>() {
+        if value.is_finite() && value > 0.0 {
+            return Ok(PresetSize::Proportion(value));
+        }
+        return Err(eval_runtime_error(
+            "proportional size must be finite and positive".into(),
+        ));
+    }
+    if let Some(value) = value.clone().try_cast::<ImmutableString>() {
+        return match SizeChange::from_str(value.as_str())
+            .map_err(|error| eval_runtime_error(format!("invalid window-map size: {error}")))?
+        {
+            SizeChange::SetFixed(value) => Ok(PresetSize::Fixed(value)),
+            SizeChange::SetProportion(value) => Ok(PresetSize::Proportion(value / 100.0)),
+            _ => Err(eval_runtime_error(
+                "relative sizes are not valid before mapping".into(),
+            )),
+        };
+    }
+    Err(eval_runtime_error(
+        "window-map size must be an integer, proportion, or size string".into(),
+    ))
 }
 
 fn policy_bool(policy: &Map, key: &str) -> Result<Option<bool>, String> {
@@ -1316,6 +1570,48 @@ fn register_window_actions(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>
             )
         },
     );
+
+    let animate_effect_context = Arc::clone(context);
+    engine.register_fn(
+        "animate_effect",
+        move |window: &mut ScriptWindow,
+              parameter: ImmutableString,
+              from: rhai::FLOAT,
+              to: rhai::FLOAT,
+              duration_ms: INT|
+              -> bool {
+            enqueue_window_effect_animation(
+                &animate_effect_context,
+                window.id() as u64,
+                parameter.into_owned(),
+                from,
+                to,
+                duration_ms,
+                String::from("ease-in-out"),
+            )
+        },
+    );
+    let animate_effect_easing_context = Arc::clone(context);
+    engine.register_fn(
+        "animate_effect",
+        move |window: &mut ScriptWindow,
+              parameter: ImmutableString,
+              from: rhai::FLOAT,
+              to: rhai::FLOAT,
+              duration_ms: INT,
+              easing: ImmutableString|
+              -> bool {
+            enqueue_window_effect_animation(
+                &animate_effect_easing_context,
+                window.id() as u64,
+                parameter.into_owned(),
+                from,
+                to,
+                duration_ms,
+                easing.into_owned(),
+            )
+        },
+    );
 }
 
 fn enqueue_context_command(
@@ -1357,7 +1653,67 @@ fn enqueue_window_effect(
     })
 }
 
+fn enqueue_window_effect_animation(
+    context: &Arc<Mutex<ApiContext>>,
+    window_id: u64,
+    parameter: String,
+    from: f64,
+    to: f64,
+    duration_ms: INT,
+    easing: String,
+) -> bool {
+    let Ok(duration_ms) = u64::try_from(duration_ms) else {
+        return false;
+    };
+    if !from.is_finite()
+        || !to.is_finite()
+        || duration_ms == 0
+        || !matches!(
+            easing.as_str(),
+            "linear" | "ease-in" | "ease-out" | "ease-in-out"
+        )
+    {
+        return false;
+    }
+    enqueue_context_command(context, |script| ScriptCommand::AnimateWindowEffect {
+        script,
+        window_id,
+        parameter,
+        from,
+        to,
+        duration: Duration::from_millis(duration_ms),
+        easing,
+    })
+}
+
 fn register_compositor_actions(engine: &mut Engine, context: &Arc<Mutex<ApiContext>>) {
+    let spawn_context = Arc::clone(context);
+    engine.register_fn(
+        "launch",
+        move |_: ScriptContext, command: Array| -> Result<bool, Box<EvalAltResult>> {
+            let command = command
+                .into_iter()
+                .map(|argument| {
+                    argument
+                        .try_cast::<ImmutableString>()
+                        .map(ImmutableString::into_owned)
+                        .ok_or_else(|| {
+                            eval_runtime_error("launch arguments must be strings".into())
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(enqueue_spawn_action(&spawn_context, Action::Spawn(command)))
+        },
+    );
+
+    let spawn_sh_context = Arc::clone(context);
+    engine.register_fn(
+        "launch_sh",
+        move |_: ScriptContext, command: ImmutableString| -> bool {
+            enqueue_spawn_action(&spawn_sh_context, Action::SpawnSh(command.into_owned()))
+        },
+    );
+
     let workspace_context = Arc::clone(context);
     engine.register_fn(
         "focus_workspace",
@@ -1480,6 +1836,21 @@ fn register_compositor_actions(engine: &mut Engine, context: &Arc<Mutex<ApiConte
                 .is_some()
         },
     );
+}
+
+fn enqueue_spawn_action(context: &Arc<Mutex<ApiContext>>, action: Action) -> bool {
+    let mut context = context.lock().unwrap();
+    if !context.permissions.dispatch
+        || !context.permissions.spawn
+        || context.commands.len() >= MAX_PENDING_COMMANDS
+    {
+        return false;
+    }
+    let script = context.script.clone();
+    context
+        .commands
+        .push_back(ScriptCommand::Action { script, action });
+    true
 }
 
 fn snapshot_maps(context: &Arc<Mutex<ApiContext>>, key: &str) -> Vec<Map> {
@@ -1614,24 +1985,6 @@ impl ScriptOutput {
 }
 
 // ── Script KDL config ────────────────────────────────────────────────
-
-/// KDL config for a script definition.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScriptConfig {
-    pub enable: bool,
-    pub directory: Option<String>,
-    pub reload_on_change: bool,
-}
-
-impl Default for ScriptConfig {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            directory: None,
-            reload_on_change: false,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1903,6 +2256,160 @@ mod tests {
     }
 
     #[test]
+    fn action_policy_can_cancel_or_replace_any_action() {
+        let engine = engine_with_script(
+            r#"
+                fn before_action(event, state, ctx) {
+                    if event.kind == "Quit" {
+                        return true;
+                    }
+                    if event.kind == "CloseWindow" {
+                        return "toggle-overview";
+                    }
+                    false
+                }
+            "#,
+        );
+
+        let mut quit = Map::new();
+        quit.insert("kind".into(), "Quit".into());
+        assert!(engine.dispatch_input_policy("before_action", quit, &detailed_state()));
+
+        let mut close = Map::new();
+        close.insert("kind".into(), "CloseWindow".into());
+        assert!(engine.dispatch_input_policy("before_action", close, &detailed_state()));
+        assert_eq!(
+            engine.take_commands(),
+            vec![ScriptCommand::Dispatch {
+                script: String::from("test"),
+                action: String::from("toggle-overview"),
+                allow_spawn: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn process_launching_requires_explicit_permission() {
+        let source = r#"
+            fn on_config_reloaded(event, ctx) {
+                ctx.launch(["foot", "--title", "script"]);
+                ctx.launch_sh("notify-send ready");
+            }
+        "#;
+        let denied = engine_with_script(source);
+        denied.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert!(denied.take_commands().is_empty());
+
+        let mut allowed = engine_with_script(source);
+        allowed.scripts[0].permissions.spawn = true;
+        allowed.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert_eq!(
+            allowed.take_commands(),
+            vec![
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::Spawn(vec![
+                        String::from("foot"),
+                        String::from("--title"),
+                        String::from("script"),
+                    ]),
+                },
+                ScriptCommand::Action {
+                    script: String::from("test"),
+                    action: Action::SpawnSh(String::from("notify-send ready")),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn before_window_map_merges_typed_placement_policy() {
+        let engine = engine_with_script(
+            r#"
+                fn before_window_map(window, state, ctx) {
+                    if window.app_id == "firefox" {
+                        return #{
+                            floating: true,
+                            focus: false,
+                            workspace: "web",
+                            output: "DP-1",
+                            width: "55%",
+                            height: 700,
+                            full_width: true,
+                        };
+                    }
+                }
+            "#,
+        );
+        let mut window = Map::new();
+        window.insert("app_id".into(), "firefox".into());
+
+        let policy = engine.before_window_map(window, &detailed_state());
+        assert!(policy.accept);
+        assert_eq!(policy.floating, Some(true));
+        assert_eq!(policy.focus, Some(false));
+        assert_eq!(policy.workspace.as_deref(), Some("web"));
+        assert_eq!(policy.output.as_deref(), Some("DP-1"));
+        assert_eq!(policy.width, Some(PresetSize::Proportion(0.55)));
+        assert_eq!(policy.height, Some(PresetSize::Fixed(700)));
+        assert_eq!(policy.full_width, Some(true));
+    }
+
+    #[test]
+    fn runtime_scripts_can_import_sibling_modules() {
+        let shell = xshell::Shell::new().unwrap();
+        let directory = shell.create_temp_dir().unwrap();
+        std::fs::write(
+            directory.path().join("helpers.rhai"),
+            "export const MESSAGE = \"from-module\";",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("main.rhai"),
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    import "helpers" as helpers;
+                    hud(helpers::MESSAGE);
+                }
+            "#,
+        )
+        .unwrap();
+
+        let mut engine = ScriptEngine::new(true, Some(directory.path().to_owned()));
+        engine.load_scripts();
+        engine.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert!(matches!(
+            engine.take_commands().as_slice(),
+            [ScriptCommand::Hud { message, .. }] if message == "from-module"
+        ));
+    }
+
+    #[test]
+    fn reload_on_change_detects_new_script_or_module_files() {
+        let shell = xshell::Shell::new().unwrap();
+        let directory = shell.create_temp_dir().unwrap();
+        std::fs::write(directory.path().join("main.rhai"), "fn on_event(event) {}").unwrap();
+        let mut engine = ScriptEngine::new(true, Some(directory.path().to_owned()));
+        engine.load_scripts();
+        engine.set_reload_on_change(true);
+
+        std::fs::write(
+            directory.path().join("new-module.rhai"),
+            "export const X = 1;",
+        )
+        .unwrap();
+        engine.next_watch_check = Instant::now();
+        assert!(engine.poll_reload_on_change());
+        assert_eq!(engine.list_scripts().len(), 2);
+
+        std::fs::write(directory.path().join("broken.rhai"), "fn {").unwrap();
+        engine.next_watch_check = Instant::now();
+        assert!(!engine.poll_reload_on_change());
+        assert_eq!(engine.list_scripts().len(), 2);
+        assert!(!engine.errors().is_empty());
+    }
+
+    #[test]
     fn timers_outputs_and_effects_are_typed_commands() {
         let engine = engine_with_script(
             r#"
@@ -1973,6 +2480,30 @@ mod tests {
                     value: ScriptEffectValue::Bool(true),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn effect_animation_is_queued_for_native_interpolation() {
+        let engine = engine_with_script(
+            r#"
+                fn on_config_reloaded(event, ctx) {
+                    ctx.window(42).animate_effect("bloom", 0.0, 0.8, 250, "ease-out");
+                }
+            "#,
+        );
+        engine.dispatch_event(&LiquidEvent::ConfigReloaded, &detailed_state());
+        assert_eq!(
+            engine.take_commands(),
+            vec![ScriptCommand::AnimateWindowEffect {
+                script: String::from("test"),
+                window_id: 42,
+                parameter: String::from("bloom"),
+                from: 0.0,
+                to: 0.8,
+                duration: Duration::from_millis(250),
+                easing: String::from("ease-out"),
+            }]
         );
     }
 

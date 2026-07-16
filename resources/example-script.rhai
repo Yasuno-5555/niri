@@ -1,5 +1,12 @@
 // Place this file in the directory configured by `script { directory "..." }`.
 
+// This hook decides initial placement before the window enters the layout.
+fn before_window_map(window, state, ctx) {
+    if window.app_id == "org.gnome.Calculator" {
+        return #{ floating: true, width: "500", height: 600 };
+    }
+}
+
 fn on_window_open(event, state, ctx) {
     let window = ctx.window(event.id);
     // Runtime policy can inspect current metadata and queue id-targeted niri actions.
@@ -24,6 +31,14 @@ fn on_focus_changed(event, state, ctx) {
     if window != () && window.urgent {
         window.set_urgent(false);
     }
+    if window != () {
+        window.animate_effect("bloom", 0.0, 0.25, 180, "ease-out");
+    }
+}
+
+// All actions can be allowed, cancelled, or replaced before execution.
+fn before_action(event, state, ctx) {
+    false
 }
 
 // Runtime key policies run before static binds. An action string consumes the key.

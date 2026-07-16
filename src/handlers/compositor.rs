@@ -3,6 +3,7 @@ use std::collections::hash_map::Entry;
 use niri_ipc::PositionChange;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::output::Output;
 use smithay::reexports::calloop::Interest;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -23,7 +24,9 @@ use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::utils::{is_mapped, send_scale_transform, with_toplevel_role};
+use crate::utils::{
+    get_credentials_for_surface, is_mapped, send_scale_transform, with_toplevel_role,
+};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
@@ -93,11 +96,11 @@ impl CompositorHandler for State {
 
                     let (
                         rules,
-                        width,
-                        height,
-                        is_full_width,
-                        output,
-                        workspace_id,
+                        mut width,
+                        mut height,
+                        mut is_full_width,
+                        mut output,
+                        mut workspace_id,
                         is_pending_maximized,
                     ) = if let InitialConfigureState::Configured {
                         rules,
@@ -148,7 +151,7 @@ impl CompositorHandler for State {
                     // The GTK about dialog sets min/max size after the initial configure but
                     // before mapping, so we need to compute open_floating at the last possible
                     // moment, that is here.
-                    let is_floating = rules.compute_open_floating(toplevel);
+                    let mut is_floating = rules.compute_open_floating(toplevel);
 
                     // Figure out if we should activate the window.
                     let activate = rules.open_focused.map(|focus| {
@@ -158,7 +161,7 @@ impl CompositorHandler for State {
                             ActivateWindow::No
                         }
                     });
-                    let activate = activate.unwrap_or_else(|| {
+                    let mut activate = activate.unwrap_or_else(|| {
                         // Check the token timestamp again in case the window took a while between
                         // requesting activation and mapping.
                         let token = activation_token_data.filter(|token| {
@@ -175,6 +178,91 @@ impl CompositorHandler for State {
                             }
                         }
                     });
+
+                    let mut script_target_override = false;
+                    if !self.niri.safe_mode_active && self.niri.script_engine.is_enabled() {
+                        let mut script_window = rhai::Map::new();
+                        let (app_id, title) = with_toplevel_role(toplevel, |role| {
+                            (
+                                role.app_id.clone().unwrap_or_default(),
+                                role.title.clone().unwrap_or_default(),
+                            )
+                        });
+                        script_window.insert("app_id".into(), app_id.into());
+                        script_window.insert("title".into(), title.into());
+                        script_window.insert("floating".into(), is_floating.into());
+                        script_window.insert(
+                            "output".into(),
+                            output.as_ref().map(Output::name).unwrap_or_default().into(),
+                        );
+                        script_window.insert(
+                            "pid".into(),
+                            get_credentials_for_surface(surface)
+                                .map(|credentials| credentials.pid as rhai::INT)
+                                .unwrap_or_default()
+                                .into(),
+                        );
+
+                        let state = self.niri.script_state();
+                        let policy = self
+                            .niri
+                            .script_engine
+                            .before_window_map(script_window, &state);
+                        if !policy.accept {
+                            toplevel.send_close();
+                            activate = ActivateWindow::No;
+                        }
+                        if let Some(value) = policy.floating {
+                            is_floating = value;
+                        }
+                        if let Some(value) = policy.focus {
+                            activate = if value {
+                                ActivateWindow::Yes
+                            } else {
+                                ActivateWindow::No
+                            };
+                        }
+                        if let Some(value) = policy.full_width {
+                            is_full_width = value;
+                        }
+                        if let Some(value) = policy.width {
+                            width = Some(value);
+                        }
+                        if let Some(value) = policy.height {
+                            height = Some(value);
+                        }
+                        if let Some(name) = policy.workspace {
+                            script_target_override = true;
+                            let target = self
+                                .niri
+                                .layout
+                                .find_workspace_by_name(&name)
+                                .map(|(_, workspace)| workspace.id());
+                            if target.is_none() {
+                                self.niri.script_engine.record_error(format!(
+                                    "before_window_map: workspace {name:?} does not exist"
+                                ));
+                            } else {
+                                workspace_id = target;
+                                output = None;
+                            }
+                        }
+                        if let Some(name) = policy.output {
+                            script_target_override = true;
+                            let target = self.niri.output_by_name_match(&name).cloned();
+                            if target.is_none() {
+                                self.niri.script_engine.record_error(format!(
+                                    "before_window_map: output {name:?} does not exist"
+                                ));
+                            } else {
+                                output = target;
+                                workspace_id = None;
+                            }
+                        }
+                        if !policy.accept {
+                            activate = ActivateWindow::No;
+                        }
+                    }
 
                     let parent = toplevel
                         .parent()
@@ -208,7 +296,15 @@ impl CompositorHandler for State {
                     });
                     let window = mapped.window.clone();
 
-                    let target = if let Some(p) = &parent {
+                    let target = if script_target_override {
+                        if let Some(id) = workspace_id {
+                            AddWindowTarget::Workspace(id)
+                        } else if let Some(output) = &output {
+                            AddWindowTarget::Output(output)
+                        } else {
+                            AddWindowTarget::Auto
+                        }
+                    } else if let Some(p) = &parent {
                         // Open dialogs next to their parent window.
                         AddWindowTarget::NextTo(p)
                     } else if let Some(id) = workspace_id {

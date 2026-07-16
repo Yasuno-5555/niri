@@ -97,8 +97,10 @@ config(nodes)
 ```
 
 Saving `config.rhai` triggers the same live reload as KDL. KDL files referenced with
-`node("include", "relative-file.kdl")` are watched too. Rhai module imports are not currently
-resolved or watched; keep reusable generators in the primary file for now.
+`node("include", "relative-file.kdl")` are watched too. Sibling Rhai modules can be loaded with
+`import "module" as module;`; imports are resolved relative
+to `config.rhai`. Module files are not yet watched independently, so touch/save the primary config
+after changing one.
 
 The evaluator permits up to 1,000,000 operations, 64 call levels, and bounded expression depth per
 reload. It exposes only the configuration constructors and environment lookup above; process,

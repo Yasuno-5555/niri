@@ -53,6 +53,9 @@ let nodes = [
     section("script", [
         node("enable"),
         node("directory", "~/.config/niri/scripts"),
+        node("reload-on-change"),
+        // Opt in only when runtime scripts need to launch programs.
+        node("allow-spawn"),
     ]),
 
     node("prefer-no-csd"),

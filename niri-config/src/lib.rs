@@ -2698,6 +2698,8 @@ mod tests {
             script: ScriptConfig {
                 enable: false,
                 directory: None,
+                reload_on_change: false,
+                allow_spawn: false,
             },
             performance_budget: PerformanceBudget {
                 target_fps: 60,
