@@ -1157,7 +1157,7 @@ impl<W: LayoutElement> Tile<W> {
         location: Point<f64, Logical>,
         mut xray_pos: XrayPos,
         focus_ring: bool,
-        switch_progress: f64,
+        _switch_progress: f64,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         let _span = tracy_client::span!("Tile::render_inner");
@@ -1165,8 +1165,6 @@ impl<W: LayoutElement> Tile<W> {
         let scale = Scale::from(self.scale);
         let fullscreen_progress = self.fullscreen_progress();
         let expanded_progress = self.expanded_progress();
-
-        let peak_p = (1.0 - (2.0 * (switch_progress - 0.5)).abs()).max(0.0) as f32;
 
         let win_alpha = if self.window.is_ignoring_opacity_window_rule() {
             1.
@@ -1193,23 +1191,11 @@ impl<W: LayoutElement> Tile<W> {
 
         let window_loc = self.window_loc();
         let window_size = self.window_size();
-        let mut animated_window_size = self.animated_window_size();
+        let animated_window_size = self.animated_window_size();
         let mut window_render_loc = location + window_loc;
         window_render_loc.x += self.window.gesture_translate_x(window_size.w);
         window_render_loc.y += self.window.gesture_translate_y(window_size.h);
 
-        // Apply workspace transition desaturation via the focus flow effect.
-        self.window.set_workspace_desaturate(peak_p);
-
-        if switch_progress > 0.0 {
-            let scale_factor = 1.0 - 0.08 * peak_p as f64;
-            let dw = window_size.w * (1.0 - scale_factor);
-            let dh = window_size.h * (1.0 - scale_factor);
-            window_render_loc.x += dw / 2.0;
-            window_render_loc.y += dh / 2.0;
-            animated_window_size.w *= scale_factor;
-            animated_window_size.h *= scale_factor;
-        }
         let area = Rectangle::new(window_render_loc, animated_window_size);
         xray_pos = xray_pos.offset(window_loc);
 
@@ -1217,8 +1203,7 @@ impl<W: LayoutElement> Tile<W> {
 
         // Clip to geometry including during the fullscreen animation to help with buggy clients
         // that submit a full-sized buffer before acking the fullscreen state (Firefox).
-        let clip_to_geometry =
-            (fullscreen_progress < 1. && rules.clip_to_geometry == Some(true)) || peak_p > 0.0;
+        let clip_to_geometry = fullscreen_progress < 1. && rules.clip_to_geometry == Some(true);
         let radius = self
             .window
             .geometry_corner_radius()
@@ -1328,8 +1313,7 @@ impl<W: LayoutElement> Tile<W> {
                             let liquid = rules
                                 .background_effect
                                 .foreground_liquid
-                                .unwrap_or(rules.background_effect.liquid.unwrap_or(false))
-                                || peak_p > 0.0;
+                                .unwrap_or(rules.background_effect.liquid.unwrap_or(false));
                             if liquid
                                 || ClippedSurfaceRenderElement::will_clip(&elem, scale, geo, radius)
                             {
@@ -1352,11 +1336,6 @@ impl<W: LayoutElement> Tile<W> {
                                     rules.background_effect.edge_highlight.unwrap_or(0.0) as f32;
                                 let bloom_val = rules.background_effect.bloom.unwrap_or(0.0) as f32;
 
-                                let adjusted_refraction = refraction_val + 0.025 * peak_p;
-                                let adjusted_aberration = aberration_val + 0.04 * peak_p;
-                                let adjusted_noise = noise_val + 0.1 * peak_p;
-                                let adjusted_saturation = saturation_val * (1.0 - 0.3 * peak_p);
-
                                 return ClippedSurfaceRenderElement::new(
                                     elem,
                                     scale,
@@ -1364,10 +1343,10 @@ impl<W: LayoutElement> Tile<W> {
                                     shader.clone(),
                                     radius,
                                     liquid,
-                                    adjusted_refraction,
-                                    adjusted_aberration,
-                                    adjusted_noise,
-                                    adjusted_saturation,
+                                    refraction_val,
+                                    aberration_val,
+                                    noise_val,
+                                    saturation_val,
                                     specular_val,
                                     edge_highlight_val,
                                     bloom_val,

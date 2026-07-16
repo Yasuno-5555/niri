@@ -66,10 +66,6 @@ pub struct Mapped {
     /// Temporary progress-driven overrides applied during gesture-edge interactions.
     gesture_progress_effect: Option<GestureProgressEffect>,
 
-    /// Desaturation factor during workspace transitions (0.0 = no effect, 1.0 = fully
-    /// desaturated).
-    workspace_desaturate: Cell<f32>,
-
     /// Whether the window rules need to be recomputed.
     ///
     /// This is not used in all cases; for example, app ID and title changes recompute the rules
@@ -305,7 +301,6 @@ impl Mapped {
             pre_commit_hook: hook,
             rules,
             gesture_progress_effect: None,
-            workspace_desaturate: Cell::new(0.0),
             need_to_recompute_rules: false,
             needs_configure: false,
             needs_frame_callback: false,
@@ -673,22 +668,8 @@ impl Mapped {
             .unwrap_or(0.0)
     }
 
-    /// Sets the desaturation factor during workspace transitions.
-    /// `0.0` = normal colors, `1.0` = fully grayscale.
-    pub fn set_workspace_desaturate(&self, amount: f32) {
-        self.workspace_desaturate.set(amount);
-    }
-
     pub fn effective_background_effect(&self) -> niri_config::BackgroundEffect {
         let mut effect = self.rules.background_effect;
-
-        // Apply workspace transition desaturation.
-        let ws_desat = self.workspace_desaturate.get();
-        if ws_desat > 0.0 {
-            let base_sat = effect.saturation.unwrap_or(1.0) as f32;
-            let desaturated = base_sat * (1.0 - ws_desat * 0.7);
-            effect.saturation = Some(desaturated as f64);
-        }
 
         let Some(gesture) = &self.gesture_progress_effect else {
             return effect;
@@ -972,10 +953,6 @@ impl LayoutElement for Mapped {
         landmarks: &'a [niri_config::Landmark],
     ) -> Option<&'a niri_config::Landmark> {
         self.find_landmark(landmarks)
-    }
-
-    fn set_workspace_desaturate(&self, amount: f32) {
-        Mapped::set_workspace_desaturate(self, amount);
     }
 
     fn gesture_opacity_multiplier(&self) -> f32 {

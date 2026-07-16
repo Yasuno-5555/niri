@@ -148,10 +148,6 @@ pub trait LayoutElement {
         None
     }
 
-    /// Sets the desaturation factor for workspace transition effects.
-    /// `0.0` = normal, `1.0` = fully grayscale.
-    fn set_workspace_desaturate(&self, _amount: f32) {}
-
     fn gesture_opacity_multiplier(&self) -> f32 {
         1.0
     }
